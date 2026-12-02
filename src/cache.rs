@@ -1,28 +1,28 @@
 //! DNS response caching using moka.
 //!
-//! Caches DNS responses with TTL-based expiration.
+//! Caches DNS responses with TTL-based expiration. A cached response is replayed as a
+//! full reply to the new request, with its TTLs reduced by the time spent in the cache.
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Record, RecordType};
-use moka::future::Cache;
 use moka::Expiry;
+use moka::future::Cache;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
 use crate::config::CacheConfig;
+use crate::domain_list::normalize_name;
 
 /// Cache key: (domain_name, query_type)
 type CacheKey = (String, RecordType);
 
-/// Cached DNS response data with expiration info
+/// A cached upstream response and when it was stored
 #[derive(Clone, Debug)]
 struct CachedResponse {
-    /// Answer records
-    answers: Vec<Record>,
-    /// Response code
-    response_code: ResponseCode,
-    /// TTL for this entry (seconds)
+    response: Message,
+    stored_at: Instant,
+    /// How long this entry lives (seconds)
     ttl_secs: u32,
 }
 
@@ -75,7 +75,10 @@ impl DnsCache {
     #[allow(dead_code)]
     pub fn disabled() -> Self {
         Self {
-            cache: Cache::builder().max_capacity(0).expire_after(DnsExpiry).build(),
+            cache: Cache::builder()
+                .max_capacity(0)
+                .expire_after(DnsExpiry)
+                .build(),
             config: CacheConfig::default(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -87,79 +90,84 @@ impl DnsCache {
         self.config.enabled && self.config.max_entries > 0
     }
 
-    /// Look up a cached response
-    pub async fn get(&self, query_name: &str, query_type: RecordType) -> Option<Message> {
+    /// Look up a cached reply for `request`: the stored response with the request's ID,
+    /// question and RD flag, and every TTL reduced by its time in the cache.
+    pub async fn lookup(&self, request: &Message) -> Option<Message> {
         if !self.is_enabled() {
             return None;
         }
 
-        let key = Self::make_key(query_name, query_type);
+        let key = Self::make_key(request)?;
 
         if let Some(cached) = self.cache.get(&key).await {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            trace!("Cache HIT: {} {:?}", query_name, query_type);
-
-            // Reconstruct response message
-            let mut response = Message::new();
-            response.set_response_code(cached.response_code);
-            response.set_message_type(hickory_proto::op::MessageType::Response);
-
-            for record in &cached.answers {
-                response.add_answer(record.clone());
-            }
-
-            return Some(response);
+            trace!("Cache HIT: {} {:?}", key.0, key.1);
+            return Some(reply_from_cache(
+                &cached.response,
+                request,
+                cached.stored_at.elapsed(),
+            ));
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        trace!("Cache MISS: {} {:?}", query_name, query_type);
+        trace!("Cache MISS: {} {:?}", key.0, key.1);
         None
     }
 
-    /// Store a response in the cache
-    pub async fn put(&self, query_name: &str, query_type: RecordType, response: &Message) {
+    /// Store the upstream `response` to `request`, if its response code is cacheable.
+    pub async fn store(&self, request: &Message, response: &Message) {
         if !self.is_enabled() {
             return;
         }
 
-        let key = Self::make_key(query_name, query_type);
+        let Some(key) = Self::make_key(request) else {
+            return;
+        };
 
-        // Calculate TTL from response records
-        let ttl = self.calculate_ttl(response);
+        let Some(ttl) = self.calculate_ttl(response) else {
+            trace!(
+                "Not caching {} {:?}: {:?}",
+                key.0,
+                key.1,
+                response.response_code()
+            );
+            return;
+        };
 
         if ttl == 0 {
-            trace!("Not caching {} {:?}: TTL is 0", query_name, query_type);
+            trace!("Not caching {} {:?}: TTL is 0", key.0, key.1);
             return;
         }
 
+        trace!(
+            "Cached {} {:?} for {}s ({} records)",
+            key.0,
+            key.1,
+            ttl,
+            response.answers().len()
+        );
+
         let cached = CachedResponse {
-            answers: response.answers().to_vec(),
-            response_code: response.response_code(),
+            response: response.clone(),
+            stored_at: Instant::now(),
             ttl_secs: ttl,
         };
 
         // Insert (TTL is handled by custom expiry policy)
         self.cache.insert(key, cached).await;
-
-        trace!(
-            "Cached {} {:?} for {}s ({} records)",
-            query_name,
-            query_type,
-            ttl,
-            response.answers().len()
-        );
     }
 
-    /// Calculate TTL for caching based on response
-    fn calculate_ttl(&self, response: &Message) -> u32 {
-        // For NXDOMAIN or other errors, use negative TTL
-        if response.response_code() != ResponseCode::NoError {
-            return self.config.negative_ttl;
-        }
-
-        // If no answers, use negative TTL
-        if response.answers().is_empty() {
-            return self.config.negative_ttl;
+    /// How long to cache a response, or `None` if its response code is not cacheable.
+    /// Only NOERROR and NXDOMAIN are cached; a SERVFAIL or REFUSED is a failure of this
+    /// attempt, not an answer about the name.
+    fn calculate_ttl(&self, response: &Message) -> Option<u32> {
+        match response.response_code() {
+            ResponseCode::NoError if !response.answers().is_empty() => {}
+            // NXDOMAIN, or NOERROR with no answers (NODATA)
+            ResponseCode::NoError | ResponseCode::NXDomain => {
+                return Some(self.config.negative_ttl);
+            }
+            _ => return None,
         }
 
         // Find minimum TTL from all answer records
@@ -171,15 +179,16 @@ impl DnsCache {
             .unwrap_or(0);
 
         // Clamp to configured range
-        min_ttl.clamp(self.config.min_ttl, self.config.max_ttl)
+        Some(min_ttl.clamp(self.config.min_ttl, self.config.max_ttl))
     }
 
-    /// Create cache key from query name and type
-    fn make_key(query_name: &str, query_type: RecordType) -> CacheKey {
-        // Normalize: lowercase, remove trailing dot
-        let normalized = query_name.to_lowercase();
-        let normalized = normalized.trim_end_matches('.');
-        (normalized.to_string(), query_type)
+    /// Cache key from the request's first question: (normalized name, type)
+    fn make_key(request: &Message) -> Option<CacheKey> {
+        let query = request.queries().first()?;
+        Some((
+            normalize_name(&query.name().to_string()),
+            query.query_type(),
+        ))
     }
 
     /// Get cache statistics
@@ -190,6 +199,27 @@ impl DnsCache {
             misses: self.misses.load(Ordering::Relaxed),
             entries: self.cache.entry_count(),
         }
+    }
+}
+
+/// Rebuild a cached response as the reply to `request`, `elapsed` after it was stored.
+fn reply_from_cache(cached: &Message, request: &Message, elapsed: Duration) -> Message {
+    let mut reply = cached.clone();
+    reply.set_id(request.id());
+    reply.set_recursion_desired(request.recursion_desired());
+    *reply.queries_mut() = request.queries().to_vec();
+
+    let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
+    age(reply.answers_mut(), elapsed);
+    age(reply.name_servers_mut(), elapsed);
+    age(reply.additionals_mut(), elapsed);
+    reply
+}
+
+/// Reduce each record's TTL by `secs`, stopping at zero.
+fn age(records: &mut [Record], secs: u32) {
+    for record in records {
+        record.set_ttl(record.ttl().saturating_sub(secs));
     }
 }
 
@@ -218,91 +248,152 @@ impl CacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::rr::{Name, RData, Record};
+    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::rr::{Name, RData};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
 
-    fn create_test_response(domain: &str, ip: Ipv4Addr, ttl: u32) -> Message {
-        let mut response = Message::new();
-        response.set_response_code(ResponseCode::NoError);
-        response.set_message_type(hickory_proto::op::MessageType::Response);
-
-        let name = Name::from_str(domain).unwrap();
-        let record = Record::from_rdata(name, ttl, RData::A(ip.into()));
-        response.add_answer(record);
-
-        response
-    }
-
-    #[tokio::test]
-    async fn test_cache_hit_miss() {
-        let config = CacheConfig {
+    fn config() -> CacheConfig {
+        CacheConfig {
             enabled: true,
             max_entries: 100,
             min_ttl: 10,
             max_ttl: 3600,
             negative_ttl: 60,
-        };
-        let cache = DnsCache::new(config);
+        }
+    }
 
-        // Initial lookup should miss
-        let result = cache.get("example.com", RecordType::A).await;
-        assert!(result.is_none());
+    fn request(id: u16, name: &str, query_type: RecordType) -> Message {
+        let mut request = Message::new();
+        request.set_id(id).set_recursion_desired(true);
+        request.add_query(Query::query(Name::from_str(name).unwrap(), query_type));
+        request
+    }
 
-        // Store a response
-        let response = create_test_response("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
-        cache.put("example.com", RecordType::A, &response).await;
+    /// The upstream's reply to `request`: one A record with `ttl`, or no answers.
+    fn response(request: &Message, rcode: ResponseCode, ttl: Option<u32>) -> Message {
+        let mut response = Message::new();
+        response
+            .set_id(request.id())
+            .set_message_type(MessageType::Response)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(rcode);
+        response.add_queries(request.queries().to_vec());
+        if let Some(ttl) = ttl {
+            let name = request.queries()[0].name().clone();
+            response.add_answer(Record::from_rdata(
+                name,
+                ttl,
+                RData::A(Ipv4Addr::new(1, 2, 3, 4).into()),
+            ));
+        }
+        response
+    }
 
-        // Should now hit
-        let result = cache.get("example.com", RecordType::A).await;
-        assert!(result.is_some());
+    #[tokio::test]
+    async fn test_cache_hit_miss() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "example.com.", RecordType::A);
 
-        // Different query type should miss
-        let result = cache.get("example.com", RecordType::AAAA).await;
-        assert!(result.is_none());
+        assert!(cache.lookup(&first).await.is_none());
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
 
-        // Check stats
+        assert!(
+            cache
+                .lookup(&request(2, "EXAMPLE.com.", RecordType::A))
+                .await
+                .is_some()
+        );
+        assert!(
+            cache
+                .lookup(&request(3, "example.com.", RecordType::AAAA))
+                .await
+                .is_none()
+        );
+
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 2);
     }
 
     #[tokio::test]
-    async fn test_cache_disabled() {
-        let config = CacheConfig {
-            enabled: false,
-            ..Default::default()
-        };
-        let cache = DnsCache::new(config);
+    async fn test_cached_reply_has_the_shape_of_a_fresh_reply_to_the_new_request() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "example.com.", RecordType::A);
+        let fresh = response(&first, ResponseCode::NoError, Some(300));
+        cache.store(&first, &fresh).await;
 
-        let response = create_test_response("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
-        cache.put("example.com", RecordType::A, &response).await;
+        let second = request(4242, "Example.COM.", RecordType::A);
+        let cached = cache.lookup(&second).await.unwrap();
 
-        // Should always miss when disabled
-        let result = cache.get("example.com", RecordType::A).await;
-        assert!(result.is_none());
+        assert_eq!(cached.id(), 4242);
+        assert_eq!(cached.queries(), second.queries());
+        assert_eq!(cached.message_type(), MessageType::Response);
+        assert!(cached.recursion_desired());
+        assert!(cached.recursion_available());
+        assert_eq!(cached.answers(), fresh.answers());
+    }
+
+    #[test]
+    fn test_cached_reply_ttls_count_down() {
+        let first = request(1, "example.com.", RecordType::A);
+        let stored = response(&first, ResponseCode::NoError, Some(300));
+
+        let reply = reply_from_cache(&stored, &first, Duration::from_secs(100));
+        assert_eq!(reply.answers()[0].ttl(), 200);
+
+        let reply = reply_from_cache(&stored, &first, Duration::from_secs(1000));
+        assert_eq!(reply.answers()[0].ttl(), 0);
     }
 
     #[tokio::test]
-    async fn test_ttl_clamping() {
-        let config = CacheConfig {
-            enabled: true,
-            max_entries: 100,
+    async fn test_nxdomain_is_cached_but_servfail_is_not() {
+        let cache = DnsCache::new(config());
+
+        let missing = request(1, "missing.test.", RecordType::A);
+        cache
+            .store(&missing, &response(&missing, ResponseCode::NXDomain, None))
+            .await;
+        let cached = cache.lookup(&missing).await.unwrap();
+        assert_eq!(cached.response_code(), ResponseCode::NXDomain);
+
+        let broken = request(2, "broken.test.", RecordType::A);
+        cache
+            .store(&broken, &response(&broken, ResponseCode::ServFail, None))
+            .await;
+        assert!(cache.lookup(&broken).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cache_disabled() {
+        let cache = DnsCache::new(CacheConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+
+        assert!(cache.lookup(&first).await.is_none());
+    }
+
+    #[test]
+    fn test_ttl_clamping() {
+        let cache = DnsCache::new(CacheConfig {
             min_ttl: 60,
             max_ttl: 300,
-            negative_ttl: 30,
-        };
-        let cache = DnsCache::new(config);
+            ..config()
+        });
+        let first = request(1, "example.com.", RecordType::A);
 
-        // Response with TTL below min
-        let response = create_test_response("low-ttl.com", Ipv4Addr::new(1, 2, 3, 4), 10);
-        let ttl = cache.calculate_ttl(&response);
-        assert_eq!(ttl, 60); // Clamped to min
+        let low = response(&first, ResponseCode::NoError, Some(10));
+        assert_eq!(cache.calculate_ttl(&low), Some(60)); // Clamped to min
 
-        // Response with TTL above max
-        let response = create_test_response("high-ttl.com", Ipv4Addr::new(1, 2, 3, 4), 86400);
-        let ttl = cache.calculate_ttl(&response);
-        assert_eq!(ttl, 300); // Clamped to max
+        let high = response(&first, ResponseCode::NoError, Some(86400));
+        assert_eq!(cache.calculate_ttl(&high), Some(300)); // Clamped to max
     }
 }
-

@@ -67,7 +67,7 @@ The handle to assert on is the router's log line for each query:
 <name> <TYPE> [CACHE] => ...
 ```
 
-`match_type` is one of `domain`, `domain_suffix`, `domain_keyword`, `domain_list(full)`, `domain_list`, `domain_list(keyword)`. When there are no A/AAAA answers, the part after `=>` is the response code, for example `NoError`.
+`match_type` is one of `domain`, `domain_suffix`, `domain_keyword`, `domain_regexp`. It names the kind of entry that matched, whether it came from the rule itself or from one of its domain lists. `<value>` is the entry normalized: lowercase, with no leading or trailing dot (`.cn` logs as `cn`). When there are no A/AAAA answers, the part after `=>` is the response code, for example `NoError`.
 
 For IPv6, query directly (`q` targets 127.0.0.1): `dig @::1 -p <port> example.com A`.
 

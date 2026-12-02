@@ -44,7 +44,8 @@ max_entries = 10000
 min_ttl = 60
 # Maximum TTL in seconds - limits long TTLs (default: 86400 = 24 hours)
 max_ttl = 86400
-# TTL for negative responses (NXDOMAIN, etc.) in seconds (default: 300)
+# TTL for negative responses (NXDOMAIN, or NOERROR with no answers) in seconds (default: 300).
+# Other errors such as SERVFAIL are never cached.
 negative_ttl = 300
 
 # ============================================================================

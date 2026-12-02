@@ -30,6 +30,7 @@ tokio-socks = "0.5"
 prost = "0.14"
 xz2 = "0.1"
 moka = { version = "0.12", features = ["future"] }
+regex = "1"
 
 # jemalloc for better memory performance (Linux/macOS only)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

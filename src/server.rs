@@ -1,12 +1,12 @@
 //! UDP/TCP DNS server implementation.
 
 use anyhow::Result;
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Header, Message, ResponseCode};
 use hickory_proto::serialize::binary::BinDecodable;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 use crate::router::Router;
@@ -33,14 +33,10 @@ impl DnsServer {
         for addr in &self.listen_addrs {
             let server = self.clone();
             let addr = *addr;
-            handles.push(tokio::spawn(async move {
-                server.run_udp(addr).await
-            }));
+            handles.push(tokio::spawn(async move { server.run_udp(addr).await }));
 
             let server = self.clone();
-            handles.push(tokio::spawn(async move {
-                server.run_tcp(addr).await
-            }));
+            handles.push(tokio::spawn(async move { server.run_tcp(addr).await }));
         }
 
         // Wait for any listener to finish (which would be an error)
@@ -119,29 +115,17 @@ async fn handle_udp_query(
 ) -> Result<()> {
     debug!("Received UDP query from {} ({} bytes)", src, data.len());
 
-    // Parse the DNS message
-    let request = match Message::from_bytes(data) {
-        Ok(msg) => msg,
-        Err(e) => {
-            warn!("Failed to parse DNS message from {}: {}", src, e);
-            return Ok(());
-        }
+    let Some(response_bytes) = answer(data, async |request| router.resolve(request).await).await
+    else {
+        return Ok(());
     };
-
-    // Process the query through the router
-    let response = match router.resolve(request).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            warn!("Failed to resolve query: {}", e);
-            return Ok(());
-        }
-    };
-
-    // Serialize and send response
-    let response_bytes = response.to_vec()?;
     socket.send_to(&response_bytes, src).await?;
 
-    debug!("Sent UDP response to {} ({} bytes)", src, response_bytes.len());
+    debug!(
+        "Sent UDP response to {} ({} bytes)",
+        src,
+        response_bytes.len()
+    );
     Ok(())
 }
 
@@ -166,7 +150,7 @@ async fn handle_tcp_connection(
         }
 
         let len = u16::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > 65535 {
+        if len == 0 {
             warn!("Invalid DNS message length from {}: {}", src, len);
             break;
         }
@@ -175,50 +159,129 @@ async fn handle_tcp_connection(
         let mut data = vec![0u8; len];
         stream.read_exact(&mut data).await?;
 
-        // Parse the DNS message
-        let request = match Message::from_bytes(&data) {
-            Ok(msg) => msg,
-            Err(e) => {
-                warn!("Failed to parse DNS message from {}: {}", src, e);
-                continue;
-            }
+        let Some(response_bytes) =
+            answer(&data, async |request| router.resolve(request).await).await
+        else {
+            continue;
         };
-
-        // Process the query
-        let response = match router.resolve(request).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                warn!("Failed to resolve query: {}", e);
-                continue;
-            }
-        };
-
-        // Serialize response with length prefix
-        let response_bytes = response.to_vec()?;
-        let len_bytes = (response_bytes.len() as u16).to_be_bytes();
+        let len_bytes = u16::try_from(response_bytes.len())?.to_be_bytes();
 
         stream.write_all(&len_bytes).await?;
         stream.write_all(&response_bytes).await?;
 
-        debug!("Sent TCP response to {} ({} bytes)", src, response_bytes.len());
+        debug!(
+            "Sent TCP response to {} ({} bytes)",
+            src,
+            response_bytes.len()
+        );
     }
 
     Ok(())
 }
 
-/// Create a DNS error response
-#[allow(dead_code)]
-pub fn create_error_response(request: &Message, rcode: ResponseCode) -> Message {
-    let mut response = Message::new();
-    response.set_id(request.id());
-    response.set_message_type(MessageType::Response);
-    response.set_op_code(request.op_code());
-    response.set_response_code(rcode);
+/// Turn one DNS request packet into its reply packet, whatever the transport.
+/// A packet that does not parse gets FORMERR and a failed resolve gets SERVFAIL, so the
+/// client hears back instead of timing out. Returns `None` only when there is nothing to
+/// reply to (no readable header) or the reply cannot be serialized.
+async fn answer(
+    data: &[u8],
+    resolve: impl AsyncFnOnce(&Message) -> Result<Message>,
+) -> Option<Vec<u8>> {
+    let response = match Message::from_bytes(data) {
+        Ok(request) => match resolve(&request).await {
+            Ok(response) => response,
+            Err(e) => {
+                warn!("Failed to resolve query: {:#}", e);
+                error_response(&request, ResponseCode::ServFail)
+            }
+        },
+        Err(e) => {
+            warn!("Failed to parse DNS message: {}", e);
+            let header = Header::from_bytes(data).ok()?;
+            Message::error_msg(header.id(), header.op_code(), ResponseCode::FormErr)
+        }
+    };
 
-    // Copy the question section
-    for query in request.queries() {
-        response.add_query(query.clone());
+    match response.to_vec() {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            warn!("Failed to serialize DNS response: {}", e);
+            None
+        }
+    }
+}
+
+/// An error reply to `request` that echoes its ID, opcode, question, and RD flag.
+fn error_response(request: &Message, rcode: ResponseCode) -> Message {
+    let mut response = Message::error_msg(request.id(), request.op_code(), rcode);
+    response.set_recursion_desired(request.recursion_desired());
+    response.set_recursion_available(true);
+    response.add_queries(request.queries().to_vec());
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::rr::{Name, RecordType};
+    use std::str::FromStr;
+
+    fn request_bytes() -> Vec<u8> {
+        let mut request = Message::new();
+        request.set_id(777).set_recursion_desired(true);
+        request.add_query(Query::query(
+            Name::from_str("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        request.to_vec().unwrap()
     }
 
-    response
+    async fn reply(data: &[u8], resolve: impl AsyncFnOnce(&Message) -> Result<Message>) -> Message {
+        Message::from_vec(&answer(data, resolve).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_resolved_query_returns_the_resolver_response() {
+        let response = reply(&request_bytes(), async |request: &Message| {
+            let mut response = request.clone();
+            response.set_message_type(MessageType::Response);
+            Ok(response)
+        })
+        .await;
+        assert_eq!(response.id(), 777);
+        assert_eq!(response.response_code(), ResponseCode::NoError);
+    }
+
+    #[tokio::test]
+    async fn test_failed_resolve_returns_servfail_with_the_question() {
+        let response = reply(&request_bytes(), async |_: &Message| {
+            anyhow::bail!("upstream down")
+        })
+        .await;
+        assert_eq!(response.id(), 777);
+        assert_eq!(response.message_type(), MessageType::Response);
+        assert_eq!(response.response_code(), ResponseCode::ServFail);
+        assert!(response.recursion_desired());
+        assert_eq!(response.queries()[0].name().to_string(), "example.com.");
+    }
+
+    #[tokio::test]
+    async fn test_unparseable_packet_with_a_header_returns_formerr() {
+        // A valid header claiming one question, then garbage instead of the question.
+        let mut data = request_bytes()[..12].to_vec();
+        data.extend_from_slice(&[0xff, 0xff]);
+        let response = reply(&data, async |_: &Message| anyhow::bail!("not called")).await;
+        assert_eq!(response.id(), 777);
+        assert_eq!(response.response_code(), ResponseCode::FormErr);
+    }
+
+    #[tokio::test]
+    async fn test_packet_without_a_header_gets_no_reply() {
+        assert!(
+            answer(&[0x03], async |_: &Message| anyhow::bail!("not called"))
+                .await
+                .is_none()
+        );
+    }
 }

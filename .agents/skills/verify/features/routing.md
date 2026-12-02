@@ -22,10 +22,10 @@ Preconditions:
 - A fresh `$V launch`. None of the names below has been queried yet in this run.
 
 - **Exact domain.** Run `$V q rule-domain example.com A`. The log shows `example.com A [rule#1 domain:example.com] -> cloudflare via direct [ECS:none]`.
-- **Suffix.** Run `$V q rule-suffix www.gov.cn A`. The log shows `[rule#2 domain_suffix:.cn] -> alidns via direct`, and the answers are tagged `(CN)`.
+- **Suffix.** Run `$V q rule-suffix www.gov.cn A`. The log shows `[rule#2 domain_suffix:cn] -> alidns via direct`, and the answers are tagged `(CN)`.
 - **Keyword.** Run `$V q rule-keyword o-o.myaddr.l.google.com TXT`. The log shows `[rule#3 domain_keyword:myaddr] -> google`.
-- **List file, full.** Run `$V q rule-list-full www.example.net A`. The log shows `[rule#4 domain_list(full):www.example.net] -> cloudflare`.
-- **List file, suffix.** Run `$V q rule-list-suffix www.example.org A`. The log shows `[rule#4 domain_list:example.org] -> cloudflare`.
+- **List file, full.** Run `$V q rule-list-full www.example.net A`. The log shows `[rule#4 domain:www.example.net] -> cloudflare`.
+- **List file, suffix.** Run `$V q rule-list-suffix www.example.org A`. The log shows `[rule#4 domain_suffix:example.org] -> cloudflare`.
 - **Default.** Run `$V q rule-default github.com A`. The log shows `github.com A [default] -> alidns via direct`.
 - **First match wins.** `example.com` is rule #1 only. `sub.example.com` matches no rule, so `$V q rule-nomatch sub.example.com A` logs `[default] -> alidns ... => NXDomain`.
 
@@ -33,5 +33,5 @@ Preconditions:
 
 - A name that was already queried in this run logs `[CACHE]` with no rule. Use a new name, or launch again.
 - `domain_list` (geosite names such as `cn`) downloads `dlc.dat.xz` from GitHub at startup into `~/Library/Caches/resolute/domain-lists`, the user's shared cache. The base config leaves it out on purpose. To verify it, add a `domain_list` rule to a copied config and expect network access to GitHub. A failed download only logs `Failed to load domain list`, and the rule then matches nothing.
-- `regexp:` lines in domain lists are parsed but never matched.
-- Within one rule the check order is: `domain`, then list `full:`, then `domain_suffix`, then list `domain:`, then `domain_keyword`, then list `keyword:`. The `match_type` in the log tells you which one fired.
+- `regexp:` lines in domain lists are matched against the lowercased name. An invalid pattern logs `Skipping invalid domain regexp` at startup and is ignored.
+- Within one rule the rule's own entries and its lists are merged, and the check order is: exact (`domain`, `full:`), then suffix (`domain_suffix`, `domain:`, longest suffix first), then keyword, then `regexp:`. Matching ignores case and a trailing dot. A suffix matches only on a label boundary, so `xbaidu.com` does not match `baidu.com`.

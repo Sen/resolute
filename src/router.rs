@@ -9,7 +9,7 @@ use tracing::{info, trace, warn};
 
 use crate::cache::DnsCache;
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
-use crate::domain_list::{DomainList, DomainListLoader};
+use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
 use crate::geoip::GeoIpLookup;
 use crate::upstream::{self, UpstreamClient};
@@ -36,7 +36,7 @@ impl Route {
 /// Information about how a rule was matched
 #[derive(Debug, Clone)]
 pub struct MatchInfo {
-    /// Match type (domain, domain_suffix, domain_keyword, domain_list)
+    /// Match type (domain, domain_suffix, domain_keyword, domain_regexp)
     pub match_type: String,
     /// The value that matched
     pub matched_value: String,
@@ -44,20 +44,18 @@ pub struct MatchInfo {
     pub rule_index: usize,
 }
 
-/// Compiled rule with loaded domain lists and its route
+/// Compiled rule: every domain it matches and its route
 struct CompiledRule {
-    /// Original rule reference
-    rule: Rule,
-    /// Loaded domain list (merged from domain_list and domain_list_file)
-    loaded_domains: DomainList,
+    /// The rule's own domain / domain_suffix / domain_keyword plus its loaded lists
+    domains: DomainMatcher,
     /// Rule index (for logging)
     rule_index: usize,
     route: Route,
 }
 
 /// Builds the client for an upstream: `(label, upstream, proxy) -> client`.
-type Connect<'a> =
-    dyn FnMut(String, &UpstreamConfig, Option<&ProxyConfig>) -> Result<Arc<dyn UpstreamClient>> + 'a;
+type Connect<'a> = dyn FnMut(String, &UpstreamConfig, Option<&ProxyConfig>) -> Result<Arc<dyn UpstreamClient>>
+    + 'a;
 
 /// The routing table: rules in order, then the default route.
 struct Routes {
@@ -67,8 +65,13 @@ struct Routes {
 
 impl Routes {
     /// Compile every rule and the default into a `Route`. `domain_lists[i]` holds the
-    /// loaded domain lists of `config.rules[i]`. Clients are shared per (upstream, proxy).
-    fn compile(config: &Config, domain_lists: Vec<DomainList>, connect: &mut Connect) -> Result<Self> {
+    /// loaded domain lists of `config.rules[i]`, merged here with the rule's own entries.
+    /// Clients are shared per (upstream, proxy).
+    fn compile(
+        config: &Config,
+        domain_lists: Vec<DomainList>,
+        connect: &mut Connect,
+    ) -> Result<Self> {
         let mut clients = HashMap::new();
         let mut rules = Vec::new();
         for (idx, (rule, loaded_domains)) in config.rules.iter().zip(domain_lists).enumerate() {
@@ -81,8 +84,7 @@ impl Routes {
                 connect,
             )?;
             rules.push(CompiledRule {
-                rule: rule.clone(),
-                loaded_domains,
+                domains: DomainMatcher::new(rule_domains(rule, loaded_domains)),
                 rule_index: idx + 1, // 1-based for display
                 route,
             });
@@ -105,81 +107,30 @@ impl Routes {
             .unwrap_or((&self.default, None))
     }
 
-    /// Match query name against domain rules
     fn match_domain_rules(&self, query_name: &str) -> Option<(&Route, Option<MatchInfo>)> {
-        let query_lower = query_name.to_lowercase();
-        // Remove trailing dot if present
-        let query_normalized = query_lower.trim_end_matches('.');
-
-        for compiled in &self.rules {
-            let rule = &compiled.rule;
-
-            // Check exact domain match (from config)
-            for domain in &rule.domain {
-                if query_normalized == domain.to_lowercase() {
-                    return Some(compiled.matched("domain", domain));
-                }
-            }
-
-            // Check exact domain match (from loaded domain lists)
-            for domain in &compiled.loaded_domains.domains {
-                if query_normalized == domain.as_str() {
-                    return Some(compiled.matched("domain_list(full)", domain));
-                }
-            }
-
-            // Check domain suffix match (from config)
-            for suffix in &rule.domain_suffix {
-                let suffix_lower = suffix.to_lowercase();
-                let suffix_normalized = suffix_lower.trim_start_matches('.');
-
-                if query_normalized == suffix_normalized
-                    || query_normalized.ends_with(&format!(".{}", suffix_normalized))
-                {
-                    return Some(compiled.matched("domain_suffix", suffix));
-                }
-            }
-
-            // Check domain suffix match (from loaded domain lists)
-            for suffix in &compiled.loaded_domains.domain_suffixes {
-                if query_normalized == suffix.as_str()
-                    || query_normalized.ends_with(&format!(".{}", suffix))
-                {
-                    return Some(compiled.matched("domain_list", suffix));
-                }
-            }
-
-            // Check domain keyword match (from config)
-            for keyword in &rule.domain_keyword {
-                if query_normalized.contains(&keyword.to_lowercase()) {
-                    return Some(compiled.matched("domain_keyword", keyword));
-                }
-            }
-
-            // Check domain keyword match (from loaded domain lists)
-            for keyword in &compiled.loaded_domains.keywords {
-                if query_normalized.contains(keyword.as_str()) {
-                    return Some(compiled.matched("domain_list(keyword)", keyword));
-                }
-            }
-
-            // Note: regexp matching from domain lists is not implemented
-            // as it requires regex compilation and would impact performance
-        }
-
-        None
+        let name = normalize_name(query_name);
+        self.rules.iter().find_map(|compiled| {
+            let hit = compiled.domains.matches(&name)?;
+            let info = MatchInfo {
+                match_type: hit.kind.to_string(),
+                matched_value: hit.value.to_string(),
+                rule_index: compiled.rule_index,
+            };
+            Some((&compiled.route, Some(info)))
+        })
     }
 }
 
-impl CompiledRule {
-    fn matched(&self, match_type: &str, matched_value: &str) -> (&Route, Option<MatchInfo>) {
-        let info = MatchInfo {
-            match_type: match_type.to_string(),
-            matched_value: matched_value.to_string(),
-            rule_index: self.rule_index,
-        };
-        (&self.route, Some(info))
-    }
+/// A rule's own domain entries merged with its loaded domain lists.
+fn rule_domains(rule: &Rule, loaded: DomainList) -> DomainList {
+    let mut list = DomainList {
+        domains: rule.domain.clone(),
+        domain_suffixes: rule.domain_suffix.clone(),
+        keywords: rule.domain_keyword.clone(),
+        regexps: Vec::new(),
+    };
+    list.merge(loaded);
+    list
 }
 
 /// Build one route. Rule and default share this: an override wins over the upstream's
@@ -192,7 +143,9 @@ fn build_route(
     clients: &mut HashMap<(String, Option<String>), Arc<dyn UpstreamClient>>,
     connect: &mut Connect,
 ) -> Result<Route> {
-    let upstream = config.upstreams.get(upstream_name)
+    let upstream = config
+        .upstreams
+        .get(upstream_name)
         .with_context(|| format!("Upstream '{}' not found", upstream_name))?;
     let proxy_name = proxy_override.or(upstream.proxy()).cloned();
     let edns_mode = edns_override.unwrap_or(upstream.edns_client_ip());
@@ -203,7 +156,9 @@ fn build_route(
         Some(client) => client.clone(),
         None => {
             let via = proxy_name.as_deref().unwrap_or("direct");
-            let proxy_config = proxy_name.as_ref().and_then(|name| config.proxies.get(name));
+            let proxy_config = proxy_name
+                .as_ref()
+                .and_then(|name| config.proxies.get(name));
             let client = connect(format!("{}@{}", upstream_name, via), upstream, proxy_config)?;
             info!("Initialized upstream: {} via {}", upstream_name, via);
             clients.insert(key, client.clone());
@@ -222,7 +177,10 @@ fn build_route(
 /// Load each rule's domain lists (geosite names may download over the network).
 async fn load_domain_lists(config: &Config) -> Vec<DomainList> {
     // Get proxy URL if configured
-    let domain_list_proxy_url = config.domain_list.proxy.as_ref()
+    let domain_list_proxy_url = config
+        .domain_list
+        .proxy
+        .as_ref()
         .and_then(|name| config.proxies.get(name))
         .map(|p| p.url.clone());
 
@@ -241,11 +199,21 @@ async fn load_domain_lists(config: &Config) -> Vec<DomainList> {
         for name in &rule.domain_list {
             match loader.load(name).await {
                 Ok(list) => {
-                    info!("Rule #{}: Loaded domain list '{}': {} rules", idx + 1, name, list.len());
+                    info!(
+                        "Rule #{}: Loaded domain list '{}': {} rules",
+                        idx + 1,
+                        name,
+                        list.len()
+                    );
                     loaded_domains.merge(list);
                 }
                 Err(e) => {
-                    warn!("Rule #{}: Failed to load domain list '{}': {}", idx + 1, name, e);
+                    warn!(
+                        "Rule #{}: Failed to load domain list '{}': {}",
+                        idx + 1,
+                        name,
+                        e
+                    );
                 }
             }
         }
@@ -254,16 +222,25 @@ async fn load_domain_lists(config: &Config) -> Vec<DomainList> {
         for path in &rule.domain_list_file {
             match loader.load_file(path) {
                 Ok(list) => {
-                    info!("Rule #{}: Loaded domain list file '{}': {} rules", idx + 1, path, list.len());
+                    info!(
+                        "Rule #{}: Loaded domain list file '{}': {} rules",
+                        idx + 1,
+                        path,
+                        list.len()
+                    );
                     loaded_domains.merge(list);
                 }
                 Err(e) => {
-                    warn!("Rule #{}: Failed to load domain list file '{}': {}", idx + 1, path, e);
+                    warn!(
+                        "Rule #{}: Failed to load domain list file '{}': {}",
+                        idx + 1,
+                        path,
+                        e
+                    );
                 }
             }
         }
 
-        loaded_domains.deduplicate();
         domain_lists.push(loaded_domains);
     }
     domain_lists
@@ -302,7 +279,7 @@ impl Router {
     }
 
     /// Resolve a DNS query
-    pub async fn resolve(&self, request: Message) -> Result<Message> {
+    pub async fn resolve(&self, request: &Message) -> Result<Message> {
         // Extract query name
         let query = request
             .queries()
@@ -314,17 +291,18 @@ impl Router {
         trace!("Resolving {} {:?}", query_name, query_type);
 
         // Check cache first
-        if let Some(mut cached_response) = self.cache.get(&query_name, query_type).await {
-            cached_response.set_id(request.id());
+        if let Some(cached_response) = self.cache.lookup(request).await {
             self.log_cache_hit(&query_name, query_type, &cached_response);
             return Ok(cached_response);
         }
 
         let (route, match_info) = self.routes.select(&query_name);
-        let response = self.query_upstream(&request, route, match_info.as_ref()).await?;
+        let response = self
+            .query_upstream(request, route, match_info.as_ref())
+            .await?;
 
         // Cache the response
-        self.cache.put(&query_name, query_type, &response).await;
+        self.cache.store(request, &response).await;
 
         Ok(response)
     }
@@ -360,13 +338,7 @@ impl Router {
         response.set_id(request.id());
 
         // Log the query result
-        self.log_query_result(
-            &query_name,
-            query_type,
-            route,
-            match_info,
-            &response,
-        );
+        self.log_query_result(&query_name, query_type, route, match_info, &response);
 
         Ok(response)
     }
@@ -386,7 +358,9 @@ impl Router {
         let ips_with_geo: Vec<String> = ips
             .iter()
             .map(|ip| {
-                let country = self.geoip.lookup_country(*ip)
+                let country = self
+                    .geoip
+                    .lookup_country(*ip)
                     .unwrap_or_else(|| "??".to_string());
                 format!("{}({})", ip, country)
             })
@@ -400,7 +374,9 @@ impl Router {
         };
 
         let proxy_str = route.proxy_name.as_deref().unwrap_or("direct");
-        let edns_str = route.edns_subnet.as_ref()
+        let edns_str = route
+            .edns_subnet
+            .as_ref()
             .map(|s| {
                 if let Some(prefix) = s.prefix_len {
                     format!("{}/{}", s.ip, prefix)
@@ -428,19 +404,16 @@ impl Router {
     }
 
     /// Log cache hit with IPs and country codes
-    fn log_cache_hit(
-        &self,
-        query_name: &str,
-        query_type: RecordType,
-        response: &Message,
-    ) {
+    fn log_cache_hit(&self, query_name: &str, query_type: RecordType, response: &Message) {
         let ips = extract_response_ips(response);
 
         // Format IPs with country codes
         let ips_with_geo: Vec<String> = ips
             .iter()
             .map(|ip| {
-                let country = self.geoip.lookup_country(*ip)
+                let country = self
+                    .geoip
+                    .lookup_country(*ip)
                     .unwrap_or_else(|| "??".to_string());
                 format!("{}({})", ip, country)
             })
@@ -479,7 +452,10 @@ mod tests {
     #[async_trait]
     impl UpstreamClient for FakeUpstream {
         async fn query(&self, message: Message) -> Result<Message> {
-            self.seen.lock().unwrap().push((self.label.clone(), message.clone()));
+            self.seen
+                .lock()
+                .unwrap()
+                .push((self.label.clone(), message.clone()));
             Ok(message)
         }
 
@@ -535,7 +511,10 @@ upstream = "up"
         let mut connected = Vec::new();
         let mut connect = |label: String, _: &UpstreamConfig, _: Option<&ProxyConfig>| {
             connected.push(label.clone());
-            Ok(Arc::new(FakeUpstream { label, seen: seen.clone() }) as Arc<dyn UpstreamClient>)
+            Ok(Arc::new(FakeUpstream {
+                label,
+                seen: seen.clone(),
+            }) as Arc<dyn UpstreamClient>)
         };
         let lists = vec![DomainList::new(); config.rules.len()];
         let routes = Routes::compile(&config, lists, &mut connect).unwrap();
@@ -543,13 +522,18 @@ upstream = "up"
     }
 
     /// Route `name` and send it upstream; returns (client label, ECS the upstream saw, rule index).
-    async fn send(routes: &Routes, seen: &Mutex<Vec<(String, Message)>>, name: &str) -> (String, Option<String>, Option<usize>) {
+    async fn send(
+        routes: &Routes,
+        seen: &Mutex<Vec<(String, Message)>>,
+        name: &str,
+    ) -> (String, Option<String>, Option<usize>) {
         let mut message = Message::new();
         message.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
         let (route, info) = routes.select(name);
         route.query(message).await.unwrap();
         let (label, sent) = seen.lock().unwrap().pop().unwrap();
-        let ecs = extract_edns_client_subnet(&sent).map(|s| format!("{}/{}", s.addr(), s.source_prefix()));
+        let ecs = extract_edns_client_subnet(&sent)
+            .map(|s| format!("{}/{}", s.addr(), s.source_prefix()));
         (label, ecs, info.map(|i| i.rule_index))
     }
 
@@ -558,7 +542,11 @@ upstream = "up"
         let (routes, _, seen) = compile();
         assert_eq!(
             send(&routes, &seen, "inherit.test.").await,
-            ("up@p1".to_string(), Some("198.51.100.1/24".to_string()), Some(1))
+            (
+                "up@p1".to_string(),
+                Some("198.51.100.1/24".to_string()),
+                Some(1)
+            )
         );
     }
 
@@ -567,7 +555,11 @@ upstream = "up"
         let (routes, _, seen) = compile();
         assert_eq!(
             send(&routes, &seen, "override.test.").await,
-            ("up@p2".to_string(), Some("203.0.113.0/24".to_string()), Some(2))
+            (
+                "up@p2".to_string(),
+                Some("203.0.113.0/24".to_string()),
+                Some(2)
+            )
         );
     }
 
@@ -585,36 +577,5 @@ upstream = "up"
     fn test_routes_share_one_client_per_upstream_and_proxy() {
         let (_, connected, _) = compile();
         assert_eq!(connected, vec!["up@p1", "up@p2"]);
-    }
-
-    #[test]
-    fn test_domain_suffix_matching() {
-        // Test suffix matching logic
-        let query = "www.baidu.com";
-        let suffix = ".baidu.com";
-
-        let query_normalized = query.trim_end_matches('.');
-        let suffix_normalized = suffix.trim_start_matches('.');
-
-        assert!(
-            query_normalized == suffix_normalized
-                || query_normalized.ends_with(&format!(".{}", suffix_normalized))
-        );
-    }
-
-    #[test]
-    fn test_exact_domain_matching() {
-        let query = "baidu.com";
-        let domain = "baidu.com";
-
-        assert_eq!(query.to_lowercase(), domain.to_lowercase());
-    }
-
-    #[test]
-    fn test_keyword_matching() {
-        let query = "api.github.com";
-        let keyword = "github";
-
-        assert!(query.to_lowercase().contains(&keyword.to_lowercase()));
     }
 }

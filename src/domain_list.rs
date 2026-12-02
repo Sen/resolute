@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use prost::Message;
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -25,10 +26,10 @@ use xz2::read::XzDecoder;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
 pub enum DomainType {
-    Plain = 0,   // keyword match
-    Regex = 1,   // regex match
-    Domain = 2,  // domain suffix match
-    Full = 3,    // exact match
+    Plain = 0,  // keyword match
+    Regex = 1,  // regex match
+    Domain = 2, // domain suffix match
+    Full = 3,   // exact match
 }
 
 /// Domain entry in geosite
@@ -119,19 +120,91 @@ impl DomainList {
         self.keywords.extend(other.keywords);
         self.regexps.extend(other.regexps);
     }
+}
 
-    /// Deduplicate entries
-    pub fn deduplicate(&mut self) {
-        dedup_vec(&mut self.domains);
-        dedup_vec(&mut self.domain_suffixes);
-        dedup_vec(&mut self.keywords);
-        dedup_vec(&mut self.regexps);
+/// A domain list compiled for matching: names normalized, regexps compiled.
+pub struct DomainMatcher {
+    full: HashSet<String>,
+    suffixes: HashSet<String>,
+    keywords: Vec<String>,
+    regexps: Vec<Regex>,
+}
+
+/// Which entry of a `DomainMatcher` a name matched.
+pub struct DomainMatch<'a> {
+    /// `domain`, `domain_suffix`, `domain_keyword` or `domain_regexp`
+    pub kind: &'static str,
+    pub value: &'a str,
+}
+
+impl DomainMatcher {
+    /// Compile a list. Invalid regexps are logged and skipped.
+    pub fn new(list: DomainList) -> Self {
+        let regexps = list
+            .regexps
+            .iter()
+            .filter_map(|pattern| match Regex::new(pattern) {
+                Ok(regex) => Some(regex),
+                Err(e) => {
+                    warn!("Skipping invalid domain regexp '{}': {}", pattern, e);
+                    None
+                }
+            })
+            .collect();
+        Self {
+            full: list.domains.iter().map(|d| normalize_name(d)).collect(),
+            suffixes: list
+                .domain_suffixes
+                .iter()
+                .map(|s| normalize_name(s.trim_start_matches('.')))
+                .collect(),
+            keywords: list.keywords.iter().map(|k| k.to_lowercase()).collect(),
+            regexps,
+        }
+    }
+
+    /// Match a name already passed through `normalize_name`. Checks exact names, then
+    /// suffixes (on label boundaries, so `xbaidu.com` does not match `baidu.com`), then
+    /// keywords, then regexps.
+    pub fn matches<'a>(&'a self, name: &str) -> Option<DomainMatch<'a>> {
+        if let Some(value) = self.full.get(name) {
+            return Some(DomainMatch {
+                kind: "domain",
+                value,
+            });
+        }
+        let mut rest = name;
+        loop {
+            if let Some(value) = self.suffixes.get(rest) {
+                return Some(DomainMatch {
+                    kind: "domain_suffix",
+                    value,
+                });
+            }
+            match rest.split_once('.') {
+                Some((_, parent)) => rest = parent,
+                None => break,
+            }
+        }
+        if let Some(value) = self.keywords.iter().find(|k| name.contains(k.as_str())) {
+            return Some(DomainMatch {
+                kind: "domain_keyword",
+                value,
+            });
+        }
+        self.regexps
+            .iter()
+            .find(|r| r.is_match(name))
+            .map(|r| DomainMatch {
+                kind: "domain_regexp",
+                value: r.as_str(),
+            })
     }
 }
 
-fn dedup_vec(v: &mut Vec<String>) {
-    let set: HashSet<_> = v.drain(..).collect();
-    v.extend(set);
+/// Lowercase a domain name and drop its trailing dot.
+pub fn normalize_name(name: &str) -> String {
+    name.trim_end_matches('.').to_lowercase()
 }
 
 // ============================================================================
@@ -241,8 +314,7 @@ impl DomainListLoader {
             self.dat_url, proxy_info
         );
 
-        fs::create_dir_all(&self.cache_dir)
-            .context("Failed to create cache directory")?;
+        fs::create_dir_all(&self.cache_dir).context("Failed to create cache directory")?;
 
         // Build HTTP client with optional proxy
         let client = if let Some(ref proxy_url) = self.proxy_url {
@@ -280,7 +352,8 @@ impl DomainListLoader {
             info!("Decompressing xz archive...");
             let mut decoder = XzDecoder::new(&content[..]);
             let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed)
+            decoder
+                .read_to_end(&mut decompressed)
                 .context("Failed to decompress xz archive")?;
             info!(
                 "Decompressed: {} KB -> {} KB",
@@ -294,10 +367,8 @@ impl DomainListLoader {
 
         // Write to cache (atomic write via temp file)
         let temp_file = cache_file.with_extension("tmp");
-        fs::write(&temp_file, &decompressed)
-            .context("Failed to write temp cache file")?;
-        fs::rename(&temp_file, cache_file)
-            .context("Failed to rename cache file")?;
+        fs::write(&temp_file, &decompressed).context("Failed to write temp cache file")?;
+        fs::rename(&temp_file, cache_file).context("Failed to rename cache file")?;
 
         info!("Domain list cached to: {}", cache_file.display());
         Ok(())
@@ -305,11 +376,10 @@ impl DomainListLoader {
 
     /// Parse geosite.dat protobuf file
     fn parse_geosite_dat(&mut self, path: &Path) -> Result<()> {
-        let data = fs::read(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
 
-        let geosite_list = ProtoGeoSiteList::decode(&data[..])
-            .context("Failed to parse geosite.dat protobuf")?;
+        let geosite_list =
+            ProtoGeoSiteList::decode(&data[..]).context("Failed to parse geosite.dat protobuf")?;
 
         let mut cache = HashMap::new();
         for entry in geosite_list.entry {
@@ -342,14 +412,18 @@ impl DomainListLoader {
 
     /// Parse a text format domain list file
     fn parse_text_file(&self, path: &Path) -> Result<DomainList> {
-        let file = fs::File::open(path)
-            .with_context(|| format!("Failed to open {}", path.display()))?;
+        let file =
+            fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
         let reader = BufReader::new(file);
         self.parse_text_reader(reader, path)
     }
 
     /// Parse from a reader (text format)
-    fn parse_text_reader<R: Read>(&self, reader: BufReader<R>, source: &Path) -> Result<DomainList> {
+    fn parse_text_reader<R: Read>(
+        &self,
+        reader: BufReader<R>,
+        source: &Path,
+    ) -> Result<DomainList> {
         let mut list = DomainList::new();
         let base_dir = source.parent().unwrap_or(Path::new("."));
 
@@ -396,7 +470,6 @@ impl DomainListLoader {
             }
         }
 
-        list.deduplicate();
         Ok(list)
     }
 }
@@ -426,7 +499,9 @@ taobao.com @cn
         );
 
         let reader = BufReader::new(content.as_bytes());
-        let list = loader.parse_text_reader(reader, Path::new("/tmp/test.txt")).unwrap();
+        let list = loader
+            .parse_text_reader(reader, Path::new("/tmp/test.txt"))
+            .unwrap();
 
         assert!(list.domain_suffixes.contains(&"google.com".to_string()));
         assert!(list.domain_suffixes.contains(&"baidu.com".to_string()));
@@ -434,5 +509,77 @@ taobao.com @cn
         assert!(list.domains.contains(&"www.example.com".to_string()));
         assert!(list.keywords.contains(&"facebook".to_string()));
         assert!(list.regexps.contains(&"^ads\\..*\\.com$".to_string()));
+    }
+
+    fn matcher(
+        domains: &[&str],
+        suffixes: &[&str],
+        keywords: &[&str],
+        regexps: &[&str],
+    ) -> DomainMatcher {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        DomainMatcher::new(DomainList {
+            domains: strings(domains),
+            domain_suffixes: strings(suffixes),
+            keywords: strings(keywords),
+            regexps: strings(regexps),
+        })
+    }
+
+    fn matched(m: &DomainMatcher, name: &str) -> Option<(&'static str, String)> {
+        m.matches(&normalize_name(name))
+            .map(|hit| (hit.kind, hit.value.to_string()))
+    }
+
+    #[test]
+    fn test_full_matches_only_the_exact_name_ignoring_case_and_trailing_dot() {
+        let m = matcher(&["Example.COM"], &[], &[], &[]);
+        assert_eq!(
+            matched(&m, "example.com."),
+            Some(("domain", "example.com".into()))
+        );
+        assert_eq!(matched(&m, "www.example.com."), None);
+    }
+
+    #[test]
+    fn test_suffix_matches_itself_and_subdomains_on_label_boundaries() {
+        let m = matcher(&[], &[".baidu.com"], &[], &[]);
+        assert_eq!(
+            matched(&m, "baidu.com."),
+            Some(("domain_suffix", "baidu.com".into()))
+        );
+        assert_eq!(
+            matched(&m, "WWW.Baidu.com."),
+            Some(("domain_suffix", "baidu.com".into()))
+        );
+        assert_eq!(matched(&m, "xbaidu.com."), None);
+    }
+
+    #[test]
+    fn test_keyword_matches_a_substring() {
+        let m = matcher(&[], &[], &["GitHub"], &[]);
+        assert_eq!(
+            matched(&m, "api.github.com."),
+            Some(("domain_keyword", "github".into()))
+        );
+        assert_eq!(matched(&m, "gitlab.com."), None);
+    }
+
+    #[test]
+    fn test_regexp_matches_and_invalid_patterns_are_skipped() {
+        let m = matcher(&[], &[], &[], &["(", r"^ads\..*\.com$"]);
+        assert_eq!(
+            matched(&m, "ads.tracker.com."),
+            Some(("domain_regexp", r"^ads\..*\.com$".into()))
+        );
+        assert_eq!(matched(&m, "news.tracker.com."), None);
+    }
+
+    #[test]
+    fn test_exact_beats_suffix_beats_keyword() {
+        let m = matcher(&["a.example.com"], &["example.com"], &["example"], &[]);
+        assert_eq!(matched(&m, "a.example.com").unwrap().0, "domain");
+        assert_eq!(matched(&m, "b.example.com").unwrap().0, "domain_suffix");
+        assert_eq!(matched(&m, "example.org").unwrap().0, "domain_keyword");
     }
 }
