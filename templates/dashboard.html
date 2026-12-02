@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<div class="mb-6 flex flex-wrap items-center justify-between gap-3">
+  <h1 class="text-2xl font-semibold tracking-tight">Dashboard</h1>
+  <div class="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+    {% for (param, label) in [("24h", "Last 24 hours"), ("7d", "Last 7 days")] %}
+    <a href="/?range={{ param }}"
+       class="rounded-md px-3 py-1.5 {% if self.range_param() == *param %}bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900{% else %}text-slate-600 hover:text-slate-900 dark:text-slate-300{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+</div>
+
+<section class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+  {% for (label, value) in self.cards() %}
+  <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="text-sm text-slate-500 dark:text-slate-400">{{ label }}</div>
+    <div class="mt-1 text-2xl font-semibold tabular-nums">{{ value }}</div>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="mt-6 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <h2 class="font-medium">Queries per hour</h2>
+    <div class="flex gap-4 text-sm text-slate-600 dark:text-slate-300">
+      <span class="flex items-center gap-1.5"><span class="h-0.5 w-4 bg-sky-500"></span>Upstream</span>
+      <span class="flex items-center gap-1.5"><span class="h-0.5 w-4 bg-emerald-500"></span>Cache</span>
+      <span class="text-slate-400">peak {{ chart.max }}/h</span>
+    </div>
+  </div>
+  <svg viewBox="0 0 1000 200" preserveAspectRatio="none" class="h-48 w-full overflow-visible" role="img" aria-label="Queries per hour">
+    <line x1="0" y1="200" x2="1000" y2="200" class="stroke-slate-200 dark:stroke-slate-700" vector-effect="non-scaling-stroke"/>
+    <polyline points="{{ chart.upstream_points }}" fill="none" class="stroke-sky-500" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    <polyline points="{{ chart.cached_points }}" fill="none" class="stroke-emerald-500" stroke-width="2" vector-effect="non-scaling-stroke"/>
+  </svg>
+  <div class="relative mt-2 h-5 text-xs text-slate-500 dark:text-slate-400">
+    {% for label in chart.labels %}
+    <time datetime="{{ label.time.iso }}" data-format="{{ label.time.format.as_str() }}"
+          class="absolute whitespace-nowrap {% if loop.first %}{% else %}-translate-x-1/2{% endif %}"
+          style="left: {{ "{:.2}"|format(label.left_percent) }}%">{{ label.time.utc_text }}</time>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+  {% call ranking("Top domains", d.top_domains, "domain") %}{% endcall %}
+  {% call ranking("Top clients", d.top_clients, "client") %}{% endcall %}
+  {% call ranking("Most failed domains", d.top_failed_domains, "failed") %}{% endcall %}
+
+  <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <h2 class="mb-3 font-medium">Upstreams</h2>
+    {% if d.upstreams.is_empty() %}
+    <p class="text-sm text-slate-400">No queries yet</p>
+    {% else %}
+    <table class="w-full text-sm">
+      <thead class="text-left text-slate-500 dark:text-slate-400">
+        <tr><th class="pb-2 font-normal">Upstream</th><th class="pb-2 text-right font-normal">Queries</th><th class="pb-2 text-right font-normal">Avg time</th></tr>
+      </thead>
+      <tbody>
+        {% for u in d.upstreams %}
+        <tr class="border-t border-slate-100 dark:border-slate-800">
+          <td class="py-1.5">{{ u.upstream }} <span class="text-slate-400">via {{ u.proxy.as_deref().unwrap_or("direct") }}</span></td>
+          <td class="py-1.5 text-right tabular-nums">{{ u.count }}</td>
+          <td class="py-1.5 text-right tabular-nums">{{ "{:.0}"|format(u.avg_ms) }} ms</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+
+  <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <h2 class="mb-3 font-medium">Rule hits</h2>
+    {% if d.rules.is_empty() %}
+    <p class="text-sm text-slate-400">No queries yet</p>
+    {% else %}
+    <table class="w-full text-sm">
+      <tbody>
+        {% for r in d.rules %}
+        <tr class="border-t border-slate-100 first:border-0 dark:border-slate-800">
+          <td class="py-1.5">{% if let Some(index) = r.rule_index %}rule#{{ index }}{% else %}default{% endif %} <span class="text-slate-400">→ {{ r.upstream }}</span></td>
+          <td class="py-1.5 text-right tabular-nums">{{ r.count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
+
+{% macro ranking(title, entries, kind) %}
+<div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+  <h2 class="mb-3 font-medium">{{ title }}</h2>
+  {% if entries.is_empty() %}
+  <p class="text-sm text-slate-400">No queries yet</p>
+  {% else %}
+  <table class="w-full text-sm">
+    <tbody>
+      {% for entry in entries %}
+      <tr class="border-t border-slate-100 first:border-0 dark:border-slate-800">
+        <td class="max-w-0 truncate py-1.5 pr-3">
+          <a href="{{ self.ranking_link(kind, entry) }}"
+             class="text-sky-700 hover:underline dark:text-sky-400" title="{{ entry.label }}">{{ entry.label }}</a>
+        </td>
+        <td class="w-16 py-1.5 text-right tabular-nums">{{ entry.count }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endmacro %}

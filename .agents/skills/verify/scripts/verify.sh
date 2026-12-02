@@ -4,9 +4,14 @@
 #   verify.sh launch          build, write an isolated config, start, wait until a real query answers
 #                             (DOT=1 adds a DoT upstream as rule #5; PORT=N picks the first port to try;
 #                              ECS_LOCAL=1 switches the google upstream to edns_client_ip = "local";
-#                              LOCAL_IP=IP sets [default] local_ip)
+#                              LOCAL_IP=IP sets [default] local_ip;
+#                              WEB=1 adds a [web] section on the first free port from 18053, with the
+#                              query log in the run dir; WEB_USER/WEB_PASS turn on Basic Auth;
+#                              BROKEN=1 adds a last rule sending broken.test to an upstream that refuses connections)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
+#   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
+#   verify.sh sql 'SQL'       run read-only SQL against the run's query log, save the result as evidence
 #   verify.sh log             print the current run's server log
 #   verify.sh stop            kill the instance this script started; keep the evidence
 #
@@ -56,6 +61,11 @@ cmd_launch() {
   local local_ip_line=""
   [[ -n "${LOCAL_IP:-}" ]] && local_ip_line="local_ip = \"$LOCAL_IP\""
   while port_busy "$port"; do port=$((port + 1)); done
+  local web_port="" web_section=""
+  if [[ "${WEB:-0}" == 1 ]]; then
+    web_port=18053
+    while port_busy "$web_port"; do web_port=$((web_port + 1)); done
+  fi
 
   (cd "$REPO" && cargo build -q)
 
@@ -63,6 +73,17 @@ cmd_launch() {
   mkdir -p "$dir/evidence"
   dir="$(cd "$dir" && pwd -P)"
   echo "$port" > "$dir/port"
+  if [[ -n "$web_port" ]]; then
+    echo "$web_port" > "$dir/web_port"
+    web_section="[web]
+listen = \"127.0.0.1:$web_port\"
+db_path = \"$dir/query-log.sqlite\""
+    if [[ -n "${WEB_USER:-}" ]]; then
+      web_section+="
+username = \"$WEB_USER\"
+password = \"${WEB_PASS:-}\""
+    fi
+  fi
 
   cat > "$dir/domains.txt" <<'EOF'
 # v2fly text format, loaded through rule #4 (domain_list_file)
@@ -114,6 +135,8 @@ upstream = "cloudflare"
 [default]
 upstream = "alidns"
 $local_ip_line
+
+$web_section
 EOF
 
   if [[ "${DOT:-0}" == 1 ]]; then
@@ -130,6 +153,20 @@ upstream = "cloudflare_dot"
 EOF
   fi
 
+  if [[ "${BROKEN:-0}" == 1 ]]; then
+    cat >> "$dir/config.toml" <<'EOF'
+
+# Nothing listens on port 1, so every query routed here fails before reaching an upstream.
+[upstreams.broken]
+type = "doh"
+url = "https://127.0.0.1:1/dns-query"
+
+[[rules]]
+domain = ["broken.test"]
+upstream = "broken"
+EOF
+  fi
+
   "$BIN" -c "$dir/config.toml" > "$dir/evidence/server.log" 2>&1 &
   echo $! > "$dir/pid"
   ln -sfn "$dir" "$CURRENT"
@@ -140,7 +177,7 @@ EOF
     if grep -q "TCP DNS server listening on 127.0.0.1:$port" "$dir/evidence/server.log" \
       && grep -q "UDP DNS server listening on 127.0.0.1:$port" "$dir/evidence/server.log" \
       && probe "$port"; then
-      echo "READY run=$dir port=$port pid=$(cat "$dir/pid")"
+      echo "READY run=$dir port=$port pid=$(cat "$dir/pid")${web_port:+ web=http://127.0.0.1:$web_port}"
       return 0
     fi
     sleep 0.5
@@ -185,6 +222,36 @@ cmd_q() {
   echo "evidence: $out"
 }
 
+cmd_web() {
+  [[ $# -ge 1 ]] || die "usage: verify.sh web PATH [CURL ARGS...]"
+  local path="$1"; shift
+  local dir url out
+  dir="$(run_dir)"
+  [[ -f "$dir/web_port" ]] || die "this run has no web page; launch with WEB=1"
+  url="http://127.0.0.1:$(cat "$dir/web_port")$path"
+  out="$dir/evidence/$(date +%H%M%S)-web$(printf '%s' "$path" | tr -c 'A-Za-z0-9' '-' | cut -c1-40).txt"
+  {
+    echo "\$ curl -i $url $*"
+    curl -sS -i "$url" "$@" || true
+  } > "$out"
+  cat "$out"
+  echo "evidence: $out"
+}
+
+cmd_sql() {
+  [[ $# -eq 1 ]] || die "usage: verify.sh sql 'SELECT ...'"
+  local dir out
+  dir="$(run_dir)"
+  [[ -f "$dir/query-log.sqlite" ]] || die "no query log in this run; launch with WEB=1"
+  out="$dir/evidence/$(date +%H%M%S)-sql.txt"
+  {
+    echo "\$ sqlite3 -readonly query-log.sqlite \"$1\""
+    sqlite3 -readonly -header -column "$dir/query-log.sqlite" "$1"
+  } > "$out"
+  cat "$out"
+  echo "evidence: $out"
+}
+
 cmd_log() { strip_ansi < "$(run_dir)/evidence/server.log"; }
 
 cmd_stop() {
@@ -207,7 +274,9 @@ case "${1:-}" in
   launch) shift; cmd_launch "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   q) shift; cmd_q "$@" ;;
+  web) shift; cmd_web "$@" ;;
+  sql) shift; cmd_sql "$@" ;;
   log) shift; cmd_log "$@" ;;
   stop) shift; cmd_stop "$@" ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

@@ -1,0 +1,35 @@
+{% for row in rows %}
+<tr class="border-t border-slate-100 align-top dark:border-slate-800">
+  <td class="whitespace-nowrap px-3 py-2 tabular-nums text-slate-500 dark:text-slate-400">
+    <time datetime="{{ row.time.iso }}" data-format="{{ row.time.format.as_str() }}">{{ row.time.utc_text }}</time>
+  </td>
+  <td class="whitespace-nowrap px-3 py-2 tabular-nums">{{ row.client }}</td>
+  <td class="px-3 py-2">
+    <div class="break-all font-medium">{{ row.name }}</div>
+    <div class="text-xs text-slate-400">{{ row.query_type }}</div>
+  </td>
+  <td class="px-3 py-2">
+    {% if let Some(route) = row.route %}
+    <div>{{ route }}</div>
+    <div class="text-xs text-slate-400">{% if let Some(upstream) = row.upstream %}{{ upstream }}{% endif %}{% if let Some(ecs) = row.ecs %} · ECS {{ ecs }}{% endif %}</div>
+    {% else %}
+    <span class="rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">Cache</span>
+    {% endif %}
+  </td>
+  <td class="px-3 py-2">
+    <div class="break-all {% if row.failed %}text-red-600 dark:text-red-400{% endif %}">{{ row.result }}</div>
+    {% if let Some(error) = row.error %}<div class="text-xs text-red-500 dark:text-red-400">{{ error }}</div>{% endif %}
+  </td>
+  <td class="whitespace-nowrap px-3 py-2 text-right tabular-nums">{{ row.duration_ms }} ms</td>
+</tr>
+{% else %}
+<tr><td colspan="6" class="px-3 py-8 text-center text-slate-400">No matching queries</td></tr>
+{% endfor %}
+{% if let Some(url) = more_url %}
+<tr id="more" class="border-t border-slate-100 dark:border-slate-800">
+  <td colspan="6" class="px-3 py-3 text-center">
+    <button type="button" hx-get="{{ url }}" hx-target="closest tr" hx-swap="outerHTML"
+            class="rounded-lg border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Load more</button>
+  </td>
+</tr>
+{% endif %}

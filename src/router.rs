@@ -1,10 +1,11 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::Message;
-use hickory_proto::rr::RecordType;
+use hickory_proto::op::{Message, ResponseCode};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, trace, warn};
 
 use crate::cache::DnsCache;
@@ -12,6 +13,7 @@ use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, Upstrea
 use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
 use crate::geoip::GeoIpLookup;
+use crate::query_log::{QueryLog, QueryRecord, RouteRecord, now_ms};
 use crate::upstream::{self, UpstreamClient};
 
 /// Where a query goes once routed: an upstream client plus the ECS to attach.
@@ -252,11 +254,17 @@ pub struct Router {
     geoip: Arc<GeoIpLookup>,
     /// DNS response cache
     cache: DnsCache,
+    /// Where each answered query is recorded, when the web dashboard is on
+    query_log: Option<QueryLog>,
 }
 
 impl Router {
     /// Build the router from configuration: connects upstreams and loads domain lists.
-    pub async fn from_config(config: Config, geoip: GeoIpLookup) -> Result<Self> {
+    pub async fn from_config(
+        config: Config,
+        geoip: GeoIpLookup,
+        query_log: Option<QueryLog>,
+    ) -> Result<Self> {
         let domain_lists = load_domain_lists(&config).await;
         let routes = Routes::compile(&config, domain_lists, &mut upstream::connect)?;
 
@@ -275,12 +283,14 @@ impl Router {
             routes,
             geoip: Arc::new(geoip),
             cache,
+            query_log,
         })
     }
 
-    /// Resolve a DNS query
-    pub async fn resolve(&self, request: &Message) -> Result<Message> {
-        // Extract query name
+    /// Resolve a DNS query from `client`, and record it in the query log.
+    pub async fn resolve(&self, request: &Message, client: IpAddr) -> Result<Message> {
+        let started = Instant::now();
+        let time_ms = now_ms();
         let query = request
             .queries()
             .first()
@@ -290,16 +300,81 @@ impl Router {
 
         trace!("Resolving {} {:?}", query_name, query_type);
 
+        let record = |route: Option<RouteRecord>,
+                      rcode: ResponseCode,
+                      answers: &[String],
+                      error: Option<String>| {
+            if let Some(log) = &self.query_log {
+                log.record(QueryRecord {
+                    time_ms,
+                    client: client.to_canonical(),
+                    name: normalize_name(&query_name),
+                    query_type: format!("{:?}", query_type),
+                    route,
+                    rcode: format!("{:?}", rcode),
+                    answers: answers.join(", "),
+                    error,
+                    duration_ms: elapsed_ms(started),
+                });
+            }
+        };
+
         // Check cache first
         if let Some(cached_response) = self.cache.lookup(request).await {
-            self.log_cache_hit(&query_name, query_type, &cached_response);
+            let answers = self.describe_answers(&cached_response);
+            info!(
+                "{} {:?} [CACHE] => {}",
+                query_name.trim_end_matches('.'),
+                query_type,
+                result_text(&cached_response, &answers)
+            );
+            record(None, cached_response.response_code(), &answers, None);
             return Ok(cached_response);
         }
 
         let (route, match_info) = self.routes.select(&query_name);
-        let response = self
-            .query_upstream(request, route, match_info.as_ref())
-            .await?;
+        let result = route.query(request.clone()).await;
+
+        let route_record = RouteRecord {
+            rule_index: match_info.as_ref().map(|m| m.rule_index as u32),
+            matched: match_info
+                .as_ref()
+                .map(|m| format!("{}:{}", m.match_type, m.matched_value)),
+            upstream: route.upstream_name.clone(),
+            proxy: route.proxy_name.clone(),
+            ecs: route.edns_subnet.as_ref().map(ecs_text),
+        };
+        let mut response = match result {
+            Ok(response) => response,
+            Err(e) => {
+                record(
+                    Some(route_record),
+                    ResponseCode::ServFail,
+                    &[],
+                    Some(format!("{:#}", e)),
+                );
+                return Err(e);
+            }
+        };
+        // Ensure response has correct ID
+        response.set_id(request.id());
+
+        let answers = self.describe_answers(&response);
+        info!(
+            "{} {:?} [{}] -> {} via {} [ECS:{}] => {}",
+            query_name.trim_end_matches('.'),
+            query_type,
+            route_record
+                .rule_index
+                .zip(route_record.matched.as_deref())
+                .map(|(index, matched)| format!("rule#{} {}", index, matched))
+                .unwrap_or_else(|| "default".to_string()),
+            route_record.upstream,
+            route_record.proxy.as_deref().unwrap_or("direct"),
+            route_record.ecs.as_deref().unwrap_or("none"),
+            result_text(&response, &answers)
+        );
+        record(Some(route_record), response.response_code(), &answers, None);
 
         // Cache the response
         self.cache.store(request, &response).await;
@@ -313,125 +388,40 @@ impl Router {
         self.cache.stats()
     }
 
-    /// Query an upstream DNS server
-    async fn query_upstream(
-        &self,
-        request: &Message,
-        route: &Route,
-        match_info: Option<&MatchInfo>,
-    ) -> Result<Message> {
-        // Extract query info for logging
-        let query_name = request
-            .queries()
-            .first()
-            .map(|q| q.name().to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let query_type = request
-            .queries()
-            .first()
-            .map(|q| q.query_type())
-            .unwrap_or(RecordType::A);
-
-        let mut response = route.query(request.clone()).await?;
-
-        // Ensure response has correct ID
-        response.set_id(request.id());
-
-        // Log the query result
-        self.log_query_result(&query_name, query_type, route, match_info, &response);
-
-        Ok(response)
-    }
-
-    /// Log query result with IPs and country codes
-    fn log_query_result(
-        &self,
-        query_name: &str,
-        query_type: RecordType,
-        route: &Route,
-        match_info: Option<&MatchInfo>,
-        response: &Message,
-    ) {
-        let ips = extract_response_ips(response);
-
-        // Format IPs with country codes
-        let ips_with_geo: Vec<String> = ips
-            .iter()
+    /// The response's A/AAAA addresses with their countries, as `ip(CC)`.
+    fn describe_answers(&self, response: &Message) -> Vec<String> {
+        extract_response_ips(response)
+            .into_iter()
             .map(|ip| {
                 let country = self
                     .geoip
-                    .lookup_country(*ip)
+                    .lookup_country(ip)
                     .unwrap_or_else(|| "??".to_string());
                 format!("{}({})", ip, country)
             })
-            .collect();
-
-        let result_str = if ips_with_geo.is_empty() {
-            // No A/AAAA records, show response code
-            format!("{:?}", response.response_code())
-        } else {
-            ips_with_geo.join(", ")
-        };
-
-        let proxy_str = route.proxy_name.as_deref().unwrap_or("direct");
-        let edns_str = route
-            .edns_subnet
-            .as_ref()
-            .map(|s| {
-                if let Some(prefix) = s.prefix_len {
-                    format!("{}/{}", s.ip, prefix)
-                } else {
-                    s.ip.to_string()
-                }
-            })
-            .unwrap_or_else(|| "none".to_string());
-
-        // Format match info
-        let match_str = match_info
-            .map(|m| format!("rule#{} {}:{}", m.rule_index, m.match_type, m.matched_value))
-            .unwrap_or_else(|| "default".to_string());
-
-        info!(
-            "{} {:?} [{}] -> {} via {} [ECS:{}] => {}",
-            query_name.trim_end_matches('.'),
-            query_type,
-            match_str,
-            route.upstream_name,
-            proxy_str,
-            edns_str,
-            result_str
-        );
+            .collect()
     }
+}
 
-    /// Log cache hit with IPs and country codes
-    fn log_cache_hit(&self, query_name: &str, query_type: RecordType, response: &Message) {
-        let ips = extract_response_ips(response);
-
-        // Format IPs with country codes
-        let ips_with_geo: Vec<String> = ips
-            .iter()
-            .map(|ip| {
-                let country = self
-                    .geoip
-                    .lookup_country(*ip)
-                    .unwrap_or_else(|| "??".to_string());
-                format!("{}({})", ip, country)
-            })
-            .collect();
-
-        let result_str = if ips_with_geo.is_empty() {
-            format!("{:?}", response.response_code())
-        } else {
-            ips_with_geo.join(", ")
-        };
-
-        info!(
-            "{} {:?} [CACHE] => {}",
-            query_name.trim_end_matches('.'),
-            query_type,
-            result_str
-        );
+/// The part of a log line after `=>`: the answers, or the response code when there are none.
+fn result_text(response: &Message, answers: &[String]) -> String {
+    if answers.is_empty() {
+        format!("{:?}", response.response_code())
+    } else {
+        answers.join(", ")
     }
+}
+
+/// An ECS subnet as `ip` or `ip/prefix`.
+fn ecs_text(subnet: &EdnsSubnet) -> String {
+    match subnet.prefix_len {
+        Some(prefix) => format!("{}/{}", subnet.ip, prefix),
+        None => subnet.ip.to_string(),
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -440,7 +430,7 @@ mod tests {
     use crate::edns::extract_edns_client_subnet;
     use async_trait::async_trait;
     use hickory_proto::op::Query;
-    use hickory_proto::rr::Name;
+    use hickory_proto::rr::{Name, RecordType};
     use std::sync::Mutex;
 
     /// Records each query it receives as (client label, message) and echoes it back.

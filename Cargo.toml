@@ -31,6 +31,9 @@ prost = "0.14"
 xz2 = "0.1"
 moka = { version = "0.12", features = ["future"] }
 regex = "1"
+axum = "0.8.9"
+askama = "0.16.1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # jemalloc for better memory performance (Linux/macOS only)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

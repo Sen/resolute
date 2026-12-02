@@ -14,6 +14,7 @@ A DNS proxy with DoH/DoT support, EDNS Client Subnet, and GeoIP-based routing.
 - **Domain Rules** - Support for v2fly/domain-list-community
 - **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding
 - **DNS Caching** - Reduce latency and upstream load
+- **Web Dashboard** - Query counts, cache hit and failure rates, top domains and clients, upstream times, and a searchable query log
 - **Cross-platform** - Linux, macOS, Windows
 
 ## Installation
@@ -116,6 +117,23 @@ upstream = "cloudflare"
 upstream = "alidns"
 ```
 
+### Web Dashboard
+
+```toml
+[web]
+listen = "127.0.0.1:8053"     # default; only this machine can open it
+# db_path = "/var/lib/resolute/query-log.sqlite"   # default: <cache dir>/resolute/query-log.sqlite
+retention_days = 7            # 1-90, default 7
+# username = "admin"          # Basic Auth: set both or neither
+# password = "change-me"
+```
+
+Without a `[web]` section the dashboard is off and no database is created. With it, every answered query is kept in a SQLite query log for `retention_days`. Open `http://127.0.0.1:8053/` for the dashboard (last 24 hours or 7 days) and `/log` for the query log, which you can search by domain or client and filter to cache hits or failures. Times show in your browser's time zone.
+
+The query log records which sites every device on your network visits. To open the page from another device, set `listen` to a LAN address such as `0.0.0.0:8053`, and set `username` and `password`. Basic Auth sends the password unencrypted over plain HTTP, so use it only on a network you trust.
+
+Recording never slows DNS down: if the disk falls behind, records are dropped and a warning is logged at most once a minute. Startup fails if the database cannot be opened or the address is in use.
+
 ## Architecture
 
 ```
@@ -170,6 +188,8 @@ upstream = "alidns"
 | `domain_list` | v2fly domain list parser |
 | `geoip` | MaxMind GeoIP lookup |
 | `edns` | EDNS Client Subnet handling |
+| `query_log` | SQLite query log: batched background writes, retention cleanup, dashboard and search queries |
+| `web` | Dashboard and query log pages (axum, askama, htmx) |
 
 ### Tech Stack
 
@@ -180,6 +200,9 @@ upstream = "alidns"
 - **rustls** - TLS implementation
 - **moka** - High-performance cache
 - **maxminddb** - GeoIP database
+- **rusqlite** - SQLite query log (bundled SQLite)
+- **axum** / **askama** - Web server and HTML templates
+- **htmx** / **Tailwind CSS** - Page interactions and styling, embedded in the binary (no CDN)
 
 ## Testing
 

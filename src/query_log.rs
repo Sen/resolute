@@ -1,0 +1,790 @@
+//! Query log: one record per answered query, kept in SQLite for the web dashboard.
+//!
+//! Queries never wait on the disk. `QueryLog::record` hands a record to a bounded queue
+//! that one writer thread drains in batches; when the queue is full or a write fails,
+//! the records are dropped and counted instead.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, params};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
+
+/// Records waiting to be written; beyond this, new records are dropped.
+const QUEUE_CAPACITY: usize = 10_000;
+/// Most records written in one transaction.
+const MAX_BATCH: usize = 1_000;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+const DROP_REPORT_INTERVAL_SECS: u64 = 60;
+pub const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// What Resolute keeps about one answered query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryRecord {
+    /// When the query arrived, in Unix milliseconds
+    pub time_ms: i64,
+    pub client: IpAddr,
+    /// Lowercase, without the trailing dot
+    pub name: String,
+    pub query_type: String,
+    /// How the query was routed; `None` when the cache answered it
+    pub route: Option<RouteRecord>,
+    /// Response code, as in the routing log line (`NoError`, `NXDomain`, `ServFail`)
+    pub rcode: String,
+    /// Answer IPs with their countries, `1.2.3.4(US), ...`; empty when there are none
+    pub answers: String,
+    /// Why Resolute answered SERVFAIL itself, when the upstream could not be reached
+    pub error: Option<String>,
+    pub duration_ms: u32,
+}
+
+/// The routing decision for a query that went to an upstream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteRecord {
+    /// 1-based rule number; `None` for the default route
+    pub rule_index: Option<u32>,
+    /// What matched, such as `domain_suffix:cn`
+    pub matched: Option<String>,
+    pub upstream: String,
+    pub proxy: Option<String>,
+    pub ecs: Option<String>,
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Handle for adding records to the query log. Cheap to clone.
+#[derive(Clone)]
+pub struct QueryLog {
+    sender: SyncSender<QueryRecord>,
+    drops: Arc<DropReporter>,
+}
+
+impl QueryLog {
+    /// Open (or create) the database, delete records older than `retention_days`, and
+    /// start the writer thread. Fails when the database cannot be opened or written.
+    pub fn start(path: &Path, retention_days: u32) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create directory {:?}", dir))?;
+        }
+        let conn = open_for_writing(path)?;
+        let retention_ms = i64::from(retention_days) * DAY_MS;
+        let removed = prune(&conn, now_ms() - retention_ms)?;
+        info!(
+            "Query log at {:?}: keeping {} days, removed {} old records",
+            path, retention_days, removed
+        );
+
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let drops = Arc::new(DropReporter::default());
+        let writer_drops = drops.clone();
+        std::thread::Builder::new()
+            .name("query-log".to_string())
+            .spawn(move || run_writer(conn, receiver, retention_ms, &writer_drops))
+            .context("Failed to start the query log writer")?;
+        Ok(Self { sender, drops })
+    }
+
+    /// Queue a record for writing; drops it when the writer is behind.
+    pub fn record(&self, record: QueryRecord) {
+        match self.sender.try_send(record) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => self.drops.add(1, "queue full"),
+            Err(TrySendError::Disconnected(_)) => self.drops.add(1, "writer stopped"),
+        }
+    }
+}
+
+/// Counts dropped records and warns at most once a minute.
+#[derive(Default)]
+struct DropReporter {
+    dropped: AtomicU64,
+    last_report_secs: AtomicU64,
+}
+
+impl DropReporter {
+    fn add(&self, count: u64, reason: &str) {
+        self.dropped.fetch_add(count, Ordering::Relaxed);
+        let now = (now_ms() / 1000) as u64;
+        let last = self.last_report_secs.load(Ordering::Relaxed);
+        if now >= last + DROP_REPORT_INTERVAL_SECS
+            && self
+                .last_report_secs
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let dropped = self.dropped.swap(0, Ordering::Relaxed);
+            warn!("Query log dropped {} records ({})", dropped, reason);
+        }
+    }
+}
+
+fn run_writer(
+    mut conn: Connection,
+    receiver: Receiver<QueryRecord>,
+    retention_ms: i64,
+    drops: &DropReporter,
+) {
+    let mut next_prune = Instant::now() + PRUNE_INTERVAL;
+    loop {
+        if Instant::now() >= next_prune {
+            if let Err(e) = prune(&conn, now_ms() - retention_ms) {
+                warn!("Query log cleanup failed: {:#}", e);
+            }
+            next_prune = Instant::now() + PRUNE_INTERVAL;
+        }
+        let first =
+            match receiver.recv_timeout(next_prune.saturating_duration_since(Instant::now())) {
+                Ok(record) => record,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+        let mut batch = vec![first];
+        batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
+        if let Err(e) = insert(&mut conn, &batch) {
+            drops.add(batch.len() as u64, &format!("write failed: {:#}", e));
+        }
+    }
+}
+
+fn open_for_writing(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)
+        .with_context(|| format!("Failed to open query log database {:?}", path))?;
+    // Wait for another writer (a second instance, the sqlite3 CLI) instead of dropping the batch
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    create_schema(&conn).with_context(|| format!("Failed to set up query log {:?}", path))?;
+    Ok(conn)
+}
+
+fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS queries (
+            id INTEGER PRIMARY KEY,
+            time_ms INTEGER NOT NULL,
+            client TEXT NOT NULL,
+            name TEXT NOT NULL,
+            query_type TEXT NOT NULL,
+            cached INTEGER NOT NULL,
+            rule_index INTEGER,
+            matched TEXT,
+            upstream TEXT,
+            proxy TEXT,
+            ecs TEXT,
+            rcode TEXT NOT NULL,
+            answers TEXT NOT NULL,
+            error TEXT,
+            duration_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);",
+    )
+}
+
+fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index, matched,
+                upstream, proxy, ecs, rcode, answers, error, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        for r in records {
+            let route = r.route.as_ref();
+            stmt.execute(params![
+                r.time_ms,
+                r.client.to_string(),
+                r.name,
+                r.query_type,
+                route.is_none(),
+                route.and_then(|x| x.rule_index),
+                route.and_then(|x| x.matched.as_deref()),
+                route.map(|x| x.upstream.as_str()),
+                route.and_then(|x| x.proxy.as_deref()),
+                route.and_then(|x| x.ecs.as_deref()),
+                r.rcode,
+                r.answers,
+                r.error,
+                r.duration_ms,
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+/// Delete records older than `cutoff_ms`; returns how many were removed.
+fn prune(conn: &Connection, cutoff_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM queries WHERE time_ms < ?1", [cutoff_ms])
+}
+
+/// Opens read-only connections to the query log for the web pages.
+#[derive(Clone)]
+pub struct QueryLogReader {
+    path: PathBuf,
+}
+
+impl QueryLogReader {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn open(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to open query log {:?}", self.path))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+}
+
+/// A name or client and how many records it has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ranked {
+    pub label: String,
+    pub count: i64,
+}
+
+/// Queries sent through one upstream and proxy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamStat {
+    pub upstream: String,
+    pub proxy: Option<String>,
+    pub count: i64,
+    pub avg_ms: f64,
+}
+
+/// Queries routed by one rule (`None` is the default route).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleStat {
+    pub rule_index: Option<u32>,
+    pub upstream: String,
+    pub count: i64,
+}
+
+/// Queries in one hour, split by who answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HourCount {
+    /// Start of the hour, in Unix milliseconds
+    pub hour_ms: i64,
+    pub cached: i64,
+    pub upstream: i64,
+}
+
+/// Totals and rankings over the records since some time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dashboard {
+    pub total: i64,
+    pub cached: i64,
+    pub failed: i64,
+    /// Average duration of queries that went to an upstream
+    pub avg_upstream_ms: Option<f64>,
+    /// Only hours that have records, oldest first
+    pub hourly: Vec<HourCount>,
+    pub top_domains: Vec<Ranked>,
+    pub top_clients: Vec<Ranked>,
+    pub upstreams: Vec<UpstreamStat>,
+    pub rules: Vec<RuleStat>,
+    pub top_failed_domains: Vec<Ranked>,
+}
+
+const TOP_N: u32 = 10;
+const FAILED: &str = "ServFail";
+
+pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
+    let (total, cached, failed, avg_upstream_ms) = conn.query_row(
+        "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(rcode = ?2), 0),
+            avg(CASE WHEN cached = 0 THEN duration_ms END)
+         FROM queries WHERE time_ms >= ?1",
+        params![since_ms, FAILED],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+
+    let hourly = collect(
+        conn,
+        "SELECT time_ms / ?2 * ?2 AS hour, sum(cached), sum(1 - cached)
+         FROM queries WHERE time_ms >= ?1 GROUP BY hour ORDER BY hour",
+        params![since_ms, HOUR_MS],
+        |row| {
+            Ok(HourCount {
+                hour_ms: row.get(0)?,
+                cached: row.get(1)?,
+                upstream: row.get(2)?,
+            })
+        },
+    )?;
+
+    let ranked = |row: &rusqlite::Row| {
+        Ok(Ranked {
+            label: row.get(0)?,
+            count: row.get(1)?,
+        })
+    };
+    let top_domains = collect(
+        conn,
+        "SELECT name, count(*) AS n FROM queries WHERE time_ms >= ?1
+         GROUP BY name ORDER BY n DESC, name LIMIT ?2",
+        params![since_ms, TOP_N],
+        ranked,
+    )?;
+    let top_clients = collect(
+        conn,
+        "SELECT client, count(*) AS n FROM queries WHERE time_ms >= ?1
+         GROUP BY client ORDER BY n DESC, client LIMIT ?2",
+        params![since_ms, TOP_N],
+        ranked,
+    )?;
+    let top_failed_domains = collect(
+        conn,
+        "SELECT name, count(*) AS n FROM queries WHERE time_ms >= ?1 AND rcode = ?3
+         GROUP BY name ORDER BY n DESC, name LIMIT ?2",
+        params![since_ms, TOP_N, FAILED],
+        ranked,
+    )?;
+    let upstreams = collect(
+        conn,
+        "SELECT upstream, proxy, count(*) AS n, avg(duration_ms) FROM queries
+         WHERE time_ms >= ?1 AND cached = 0
+         GROUP BY upstream, proxy ORDER BY n DESC, upstream LIMIT ?2",
+        params![since_ms, TOP_N],
+        |row| {
+            Ok(UpstreamStat {
+                upstream: row.get(0)?,
+                proxy: row.get(1)?,
+                count: row.get(2)?,
+                avg_ms: row.get(3)?,
+            })
+        },
+    )?;
+    let rules = collect(
+        conn,
+        "SELECT rule_index, max(upstream), count(*) AS n FROM queries
+         WHERE time_ms >= ?1 AND cached = 0
+         GROUP BY rule_index ORDER BY n DESC, rule_index LIMIT ?2",
+        params![since_ms, TOP_N],
+        |row| {
+            Ok(RuleStat {
+                rule_index: row.get(0)?,
+                upstream: row.get(1)?,
+                count: row.get(2)?,
+            })
+        },
+    )?;
+
+    Ok(Dashboard {
+        total,
+        cached,
+        failed,
+        avg_upstream_ms,
+        hourly,
+        top_domains,
+        top_clients,
+        upstreams,
+        rules,
+        top_failed_domains,
+    })
+}
+
+/// Which records the query log page shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    All,
+    Cached,
+    Failed,
+}
+
+/// One page of the query log: records matching `text` (a domain or client fragment),
+/// the exact `name` and `client` when given, and `status`, newest first, older than
+/// record `before_id` when given.
+pub struct LogQuery<'a> {
+    pub text: &'a str,
+    pub name: Option<&'a str>,
+    pub client: Option<&'a str>,
+    pub status: Status,
+    pub before_id: Option<i64>,
+    pub limit: u32,
+}
+
+/// A record as read back, with its row id for paging.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    pub id: i64,
+    pub record: QueryRecord,
+}
+
+pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
+    let status = match query.status {
+        Status::All => "1",
+        Status::Cached => "cached = 1",
+        Status::Failed => "rcode = 'ServFail'",
+    };
+    let sql = format!(
+        "SELECT id, time_ms, client, name, query_type, cached, rule_index, matched,
+            upstream, proxy, ecs, rcode, answers, error, duration_ms
+         FROM queries
+         WHERE id < ?1 AND {status}
+           AND (?2 = '' OR instr(name, ?2) > 0 OR instr(client, ?2) > 0)
+           AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR client = ?5)
+         ORDER BY id DESC LIMIT ?3"
+    );
+    let text = query.text.trim().to_lowercase();
+    collect(
+        conn,
+        &sql,
+        params![
+            query.before_id.unwrap_or(i64::MAX),
+            text,
+            query.limit,
+            query.name,
+            query.client
+        ],
+        |row| {
+            let cached: bool = row.get(5)?;
+            let client: String = row.get(2)?;
+            let route = if cached {
+                None
+            } else {
+                Some(RouteRecord {
+                    rule_index: row.get(6)?,
+                    matched: row.get(7)?,
+                    upstream: row.get(8)?,
+                    proxy: row.get(9)?,
+                    ecs: row.get(10)?,
+                })
+            };
+            Ok(LogEntry {
+                id: row.get(0)?,
+                record: QueryRecord {
+                    time_ms: row.get(1)?,
+                    client: client.parse().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    name: row.get(3)?,
+                    query_type: row.get(4)?,
+                    route,
+                    rcode: row.get(11)?,
+                    answers: row.get(12)?,
+                    error: row.get(13)?,
+                    duration_ms: row.get(14)?,
+                },
+            })
+        },
+    )
+}
+
+fn collect<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    map: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn record(name: &str, client: &str, time_ms: i64) -> QueryRecord {
+        QueryRecord {
+            time_ms,
+            client: client.parse().unwrap(),
+            name: name.to_string(),
+            query_type: "A".to_string(),
+            route: Some(RouteRecord {
+                rule_index: Some(1),
+                matched: Some("domain_suffix:cn".to_string()),
+                upstream: "alidns".to_string(),
+                proxy: None,
+                ecs: Some("203.0.113.10".to_string()),
+            }),
+            rcode: "NoError".to_string(),
+            answers: "1.2.3.4(CN)".to_string(),
+            error: None,
+            duration_ms: 40,
+        }
+    }
+
+    fn cached(mut r: QueryRecord) -> QueryRecord {
+        r.route = None;
+        r.duration_ms = 0;
+        r
+    }
+
+    fn failed(mut r: QueryRecord) -> QueryRecord {
+        r.rcode = "ServFail".to_string();
+        r.answers = String::new();
+        r.error = Some("connection timed out".to_string());
+        r
+    }
+
+    pub(crate) fn db(records: &[QueryRecord]) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        insert(&mut conn, records).unwrap();
+        conn
+    }
+
+    fn page(conn: &Connection, text: &str, status: Status, before_id: Option<i64>) -> Vec<String> {
+        search(
+            conn,
+            &LogQuery {
+                text,
+                name: None,
+                client: None,
+                status,
+                before_id,
+                limit: 2,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.name)
+        .collect()
+    }
+
+    #[test]
+    fn search_reads_back_what_was_written() {
+        let records = [
+            record("a.cn", "192.168.1.5", 1_000),
+            cached(record("b.cn", "::1", 2_000)),
+            failed(record("c.cn", "192.168.1.6", 3_000)),
+        ];
+        let conn = db(&records);
+        let found: Vec<_> = search(
+            &conn,
+            &LogQuery {
+                text: "",
+                name: None,
+                client: None,
+                status: Status::All,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record)
+        .rev()
+        .collect();
+        assert_eq!(found, records);
+    }
+
+    #[test]
+    fn search_matches_domain_or_client_fragments_and_pages_newest_first() {
+        let conn = db(&[
+            record("api.github.com", "192.168.1.5", 1),
+            record("github.com", "192.168.1.6", 2),
+            record("example.com", "192.168.1.7", 3),
+            record("www.github.io", "192.168.1.8", 4),
+        ]);
+        assert_eq!(
+            page(&conn, "GitHub", Status::All, None),
+            ["www.github.io", "github.com"]
+        );
+        // id 2 is github.com, so the next page starts below it
+        assert_eq!(
+            page(&conn, "github", Status::All, Some(2)),
+            ["api.github.com"]
+        );
+        assert_eq!(page(&conn, "1.7", Status::All, None), ["example.com"]);
+    }
+
+    #[test]
+    fn search_by_exact_name_or_client_skips_longer_matches() {
+        let conn = db(&[
+            record("a.cn", "10.0.0.1", 1),
+            record("data.cn", "10.0.0.1", 2),
+            record("a.cn", "10.0.0.10", 3),
+        ]);
+        let ids = |name, client| {
+            search(
+                &conn,
+                &LogQuery {
+                    text: "",
+                    name,
+                    client,
+                    status: Status::All,
+                    before_id: None,
+                    limit: 10,
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some("a.cn"), None), [3, 1]);
+        assert_eq!(ids(None, Some("10.0.0.1")), [2, 1]);
+        assert_eq!(ids(Some("a.cn"), Some("10.0.0.1")), [1]);
+    }
+
+    #[test]
+    fn search_filters_by_status() {
+        let conn = db(&[
+            record("ok.test", "10.0.0.1", 1),
+            cached(record("hit.test", "10.0.0.1", 2)),
+            failed(record("bad.test", "10.0.0.1", 3)),
+        ]);
+        assert_eq!(page(&conn, "", Status::Cached, None), ["hit.test"]);
+        assert_eq!(page(&conn, "", Status::Failed, None), ["bad.test"]);
+    }
+
+    #[test]
+    fn dashboard_counts_rates_and_rankings_since_the_cutoff() {
+        let mut default_route = record("other.test", "10.0.0.2", 3 * HOUR_MS + 5);
+        if let Some(route) = default_route.route.as_mut() {
+            route.rule_index = None;
+            route.upstream = "cloudflare".to_string();
+            route.proxy = Some("us".to_string());
+        }
+        default_route.duration_ms = 100;
+        let conn = db(&[
+            record("too.old", "10.0.0.9", HOUR_MS - 1),
+            record("a.cn", "10.0.0.1", 2 * HOUR_MS),
+            record("a.cn", "10.0.0.1", 2 * HOUR_MS + 1),
+            cached(record("a.cn", "10.0.0.2", 3 * HOUR_MS)),
+            failed(record("b.cn", "10.0.0.1", 3 * HOUR_MS + 1)),
+            default_route,
+        ]);
+
+        let d = dashboard(&conn, HOUR_MS).unwrap();
+
+        assert_eq!((d.total, d.cached, d.failed), (5, 1, 1));
+        // (40 + 40 + 40 + 100) / 4 upstream queries; the cache hit is left out
+        assert_eq!(d.avg_upstream_ms, Some(55.0));
+        assert_eq!(
+            d.hourly,
+            [
+                HourCount {
+                    hour_ms: 2 * HOUR_MS,
+                    cached: 0,
+                    upstream: 2
+                },
+                HourCount {
+                    hour_ms: 3 * HOUR_MS,
+                    cached: 1,
+                    upstream: 2
+                },
+            ]
+        );
+        let labels = |r: &[Ranked]| {
+            r.iter()
+                .map(|x| (x.label.clone(), x.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&d.top_domains),
+            [
+                ("a.cn".into(), 3),
+                ("b.cn".into(), 1),
+                ("other.test".into(), 1)
+            ]
+        );
+        assert_eq!(
+            labels(&d.top_clients),
+            [("10.0.0.1".into(), 3), ("10.0.0.2".into(), 2)]
+        );
+        assert_eq!(labels(&d.top_failed_domains), [("b.cn".into(), 1)]);
+        assert_eq!(
+            d.upstreams,
+            [
+                UpstreamStat {
+                    upstream: "alidns".into(),
+                    proxy: None,
+                    count: 3,
+                    avg_ms: 40.0
+                },
+                UpstreamStat {
+                    upstream: "cloudflare".into(),
+                    proxy: Some("us".into()),
+                    count: 1,
+                    avg_ms: 100.0
+                },
+            ]
+        );
+        assert_eq!(
+            d.rules,
+            [
+                RuleStat {
+                    rule_index: Some(1),
+                    upstream: "alidns".into(),
+                    count: 3
+                },
+                RuleStat {
+                    rule_index: None,
+                    upstream: "cloudflare".into(),
+                    count: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dashboard_of_an_empty_log_has_no_average() {
+        let d = dashboard(&db(&[]), 0).unwrap();
+        assert_eq!((d.total, d.avg_upstream_ms), (0, None));
+    }
+
+    #[test]
+    fn prune_removes_only_records_before_the_cutoff() {
+        let conn = db(&[
+            record("old.test", "10.0.0.1", 99),
+            record("new.test", "10.0.0.1", 100),
+        ]);
+        assert_eq!(prune(&conn, 100).unwrap(), 1);
+        assert_eq!(page(&conn, "", Status::All, None), ["new.test"]);
+    }
+
+    #[test]
+    fn record_drops_instead_of_waiting_when_the_queue_is_full() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let log = QueryLog {
+            sender,
+            drops: Arc::default(),
+        };
+        // Nothing drains the queue, so the second record would block forever if it waited.
+        log.record(record("first.test", "10.0.0.1", 1));
+        log.record(record("second.test", "10.0.0.1", 2));
+        assert_ne!(log.drops.last_report_secs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn started_log_writes_records_to_the_database_file() {
+        let dir = std::env::temp_dir().join(format!("resolute-qlog-{}", std::process::id()));
+        let path = dir.join("nested").join("log.sqlite");
+        let log = QueryLog::start(&path, 7).unwrap();
+        log.record(record("written.test", "10.0.0.1", now_ms()));
+
+        let reader = QueryLogReader::new(path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let names = loop {
+            let names = page(&reader.open().unwrap(), "", Status::All, None);
+            if !names.is_empty() || Instant::now() > deadline {
+                break names;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(names, ["written.test"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

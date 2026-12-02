@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Query log{% endblock %}
+{% block content %}
+<h1 class="mb-6 text-2xl font-semibold tracking-tight">Query log</h1>
+<form action="/log" method="get" class="mb-4 flex flex-wrap gap-2"
+      hx-get="/log/rows" hx-target="#rows" hx-swap="innerHTML"
+      hx-trigger="input changed delay:300ms, submit">
+  {% if let Some(name) = params.name %}<input type="hidden" name="name" value="{{ name }}">{% endif %}
+  {% if let Some(client) = params.client %}<input type="hidden" name="client" value="{{ client }}">{% endif %}
+  <input type="search" name="q" value="{{ params.q }}" placeholder="Domain or client"
+         class="min-w-60 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900">
+  <select name="status" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
+    {% for (value, label) in [("all", "All queries"), ("cached", "Cache hits"), ("failed", "Failed (SERVFAIL)")] %}
+    <option value="{{ value }}"{% if self.status_param() == *value %} selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit" class="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white">Refresh</button>
+</form>
+{% if params.name.is_some() || params.client.is_some() %}
+<div class="mb-4 flex flex-wrap items-center gap-2 text-sm">
+  <span class="text-slate-500 dark:text-slate-400">Only</span>
+  {% if let Some(name) = params.name %}<span class="rounded-md bg-sky-100 px-2 py-0.5 font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300">domain {{ name }}</span>{% endif %}
+  {% if let Some(client) = params.client %}<span class="rounded-md bg-sky-100 px-2 py-0.5 font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300">client {{ client }}</span>{% endif %}
+  <a href="/log" class="text-sky-700 hover:underline dark:text-sky-400">Show all</a>
+</div>
+{% endif %}
+<div class="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+  <table class="w-full text-sm">
+    <thead class="bg-slate-50 text-left text-slate-500 dark:bg-slate-800/50 dark:text-slate-400">
+      <tr>
+        <th class="px-3 py-2 font-normal">Time</th>
+        <th class="px-3 py-2 font-normal">Client</th>
+        <th class="px-3 py-2 font-normal">Query</th>
+        <th class="px-3 py-2 font-normal">Route</th>
+        <th class="px-3 py-2 font-normal">Response</th>
+        <th class="px-3 py-2 text-right font-normal">Time taken</th>
+      </tr>
+    </thead>
+    <tbody id="rows">{{ rows|safe }}</tbody>
+  </table>
+</div>
+{% endblock %}

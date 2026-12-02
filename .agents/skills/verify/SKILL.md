@@ -21,6 +21,9 @@ V=.agents/skills/verify/scripts/verify.sh
 $V launch            # base config: 4 DoH rules, no DoT
 DOT=1 $V launch      # also add a DoT upstream as rule #5 (see features/upstreams.md)
 ECS_LOCAL=1 LOCAL_IP=120.76.1.1 $V launch  # google upstream uses "local" ECS (see features/edns-client-subnet.md)
+WEB=1 $V launch      # add [web]: dashboard + query log on a free port from 18053 (see features/web.md)
+WEB=1 WEB_USER=admin WEB_PASS=s3cret $V launch  # ...with Basic Auth
+WEB=1 BROKEN=1 $V launch  # also add a last rule sending broken.test to an unreachable upstream
 ```
 
 What it does:
@@ -42,6 +45,7 @@ The generated config's rules, which every feature file refers to:
 | 3 | `domain_keyword = ["myaddr"]` | `google` (DoH 8.8.8.8, ECS `120.76.0.0/14`) |
 | 4 | `domain_list_file` with `domain:example.org` and `full:www.example.net` | `cloudflare` |
 | 5 | only with `DOT=1`: `domain = ["one.one.one.one"]` | `cloudflare_dot` (DoT 1.1.1.1:853) |
+| last, only with `BROKEN=1` | `domain = ["broken.test"]` | `broken` (DoH `127.0.0.1:1`, always refused) |
 | default | anything else | `alidns` |
 
 ## Doctor
@@ -71,6 +75,8 @@ The handle to assert on is the router's log line for each query:
 `match_type` is one of `domain`, `domain_suffix`, `domain_keyword`, `domain_regexp`. It names the kind of entry that matched, whether it came from the rule itself or from one of its domain lists. `<value>` is the entry normalized: lowercase, with no leading or trailing dot (`.cn` logs as `cn`). When there are no A/AAAA answers, the part after `=>` is the response code, for example `NoError`.
 
 For IPv6, query directly (`q` targets 127.0.0.1): `dig @::1 -p <port> example.com A`.
+
+With `WEB=1`, `$V web <path> [curl args]` fetches a page from the run's web port (for example `$V web / -u admin:s3cret`), and `$V sql '<SELECT ...>'` reads the run's query log with `sqlite3 -readonly`. Both save their output as evidence.
 
 `$V log` prints the whole server log with ANSI colors stripped. The raw `server.log` contains color codes, because `src/main.rs` forces ANSI on and ignores `NO_COLOR`.
 

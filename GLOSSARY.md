@@ -18,3 +18,19 @@ _Avoid_: machine IP mode
 
 **Proxy ECS mode**:
 The ECS mode that sends the egress IP of the proxy the query goes through.
+
+**Client**:
+The address a query came from, with an IPv4-mapped IPv6 address read as plain IPv4.
+_Avoid_: device, source
+
+**Query record**:
+What Resolute keeps about one answered query: who asked, what was asked, how it was routed or whether the cache answered, the reply, and how long it took.
+_Avoid_: query log entry, stat
+
+**Query log**:
+Every query record within the retention period, newest first and searchable by domain or client.
+_Avoid_: history, stats database
+
+**Dashboard**:
+Totals and rankings computed from the query log over a time range; it keeps no data of its own.
+_Avoid_: statistics, stats page

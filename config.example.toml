@@ -49,6 +49,23 @@ max_ttl = 86400
 negative_ttl = 300
 
 # ============================================================================
+# Web Dashboard and Query Log
+# Remove this section to turn both off (no database is created).
+# ============================================================================
+
+[web]
+# Address of the web page (default: 127.0.0.1:8053, this machine only).
+# Use "0.0.0.0:8053" to open it from other devices, and set username/password.
+listen = "127.0.0.1:8053"
+# SQLite file for the query log (default: <cache dir>/resolute/query-log.sqlite)
+# db_path = "/var/lib/resolute/query-log.sqlite"
+# Days of queries to keep, 1-90 (default: 7)
+retention_days = 7
+# Optional Basic Auth; set both or neither. Sent unencrypted over plain HTTP.
+# username = "admin"
+# password = "change-me"
+
+# ============================================================================
 # Domain List Source (v2fly/domain-list-community)
 # See: https://github.com/v2fly/domain-list-community
 # ============================================================================

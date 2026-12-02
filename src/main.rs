@@ -13,9 +13,11 @@ mod config;
 mod domain_list;
 mod edns;
 mod geoip;
+mod query_log;
 mod router;
 mod server;
 mod upstream;
+mod web;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -26,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::geoip::GeoIpLookup;
+use crate::query_log::{QueryLog, QueryLogReader};
 use crate::router::Router;
 use crate::server::DnsServer;
 
@@ -64,9 +67,27 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to initialize GeoIP database")?;
 
+    // Open the query log and bind the web page before serving DNS, so a bad [web]
+    // section stops startup instead of failing silently later.
+    let query_log = match &config.web {
+        Some(web) => {
+            let db_path = web.db_file();
+            let query_log = QueryLog::start(&db_path, web.retention_days)
+                .context("Failed to open the query log")?;
+            let listener = tokio::net::TcpListener::bind(web.listen)
+                .await
+                .with_context(|| {
+                    format!("Failed to listen for the web dashboard on {}", web.listen)
+                })?;
+            web::spawn(listener, QueryLogReader::new(db_path), web.credentials());
+            Some(query_log)
+        }
+        None => None,
+    };
+
     // Initialize router (loads domain lists)
     let listen_addrs = config.server.listen.clone();
-    let router = Router::from_config(config, geoip)
+    let router = Router::from_config(config, geoip, query_log)
         .await
         .context("Failed to initialize router")?;
     let router = Arc::new(router);

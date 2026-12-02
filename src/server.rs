@@ -115,7 +115,10 @@ async fn handle_udp_query(
 ) -> Result<()> {
     debug!("Received UDP query from {} ({} bytes)", src, data.len());
 
-    let Some(response_bytes) = answer(data, async |request| router.resolve(request).await).await
+    let Some(response_bytes) = answer(data, async |request| {
+        router.resolve(request, src.ip()).await
+    })
+    .await
     else {
         return Ok(());
     };
@@ -159,8 +162,10 @@ async fn handle_tcp_connection(
         let mut data = vec![0u8; len];
         stream.read_exact(&mut data).await?;
 
-        let Some(response_bytes) =
-            answer(&data, async |request| router.resolve(request).await).await
+        let Some(response_bytes) = answer(&data, async |request| {
+            router.resolve(request, src.ip()).await
+        })
+        .await
         else {
             continue;
         };

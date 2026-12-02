@@ -15,6 +15,8 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub domain_list: DomainListConfig,
+    /// Web dashboard and query log; absent means off
+    pub web: Option<WebConfig>,
     #[serde(default)]
     pub proxies: HashMap<String, ProxyConfig>,
     #[serde(default)]
@@ -227,6 +229,62 @@ impl DomainListConfig {
                 .join("resolute")
                 .join("domain-lists")
         }
+    }
+}
+
+/// Web dashboard and query log configuration
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebConfig {
+    /// Address the web page listens on (default: 127.0.0.1:8053)
+    #[serde(default = "default_web_listen")]
+    pub listen: SocketAddr,
+    /// SQLite file holding the query log (default: <cache dir>/resolute/query-log.sqlite)
+    pub db_path: Option<String>,
+    /// Days of query records to keep, 1 to 90 (default: 7)
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    /// Basic Auth user name; set together with `password`
+    pub username: Option<String>,
+    /// Basic Auth password; set together with `username`
+    pub password: Option<String>,
+}
+
+fn default_web_listen() -> SocketAddr {
+    "127.0.0.1:8053".parse().unwrap()
+}
+
+fn default_retention_days() -> u32 {
+    7
+}
+
+impl WebConfig {
+    /// The SQLite file path, defaulting to the shared Resolute cache directory
+    pub fn db_file(&self) -> std::path::PathBuf {
+        match &self.db_path {
+            Some(path) => std::path::PathBuf::from(path),
+            None => dirs::cache_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("resolute")
+                .join("query-log.sqlite"),
+        }
+    }
+
+    /// The Basic Auth user name and password, when both are set
+    pub fn credentials(&self) -> Option<(&str, &str)> {
+        Some((self.username.as_deref()?, self.password.as_deref()?))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(1..=90).contains(&self.retention_days) {
+            anyhow::bail!(
+                "web.retention_days must be between 1 and 90, got {}",
+                self.retention_days
+            );
+        }
+        if self.username.is_some() != self.password.is_some() {
+            anyhow::bail!("web.username and web.password must be set together");
+        }
+        Ok(())
     }
 }
 
@@ -518,6 +576,10 @@ impl Config {
             }
         }
 
+        if let Some(web) = &self.web {
+            web.validate()?;
+        }
+
         // "local" ECS mode sends [default] local_ip, so it must be set
         if self.default.local_ip.is_none() {
             let uses_local = self
@@ -789,5 +851,62 @@ upstream = "alidns"
         .unwrap();
         let subnet = config.resolve_edns_subnet(&EdnsClientIp::Local, None);
         assert_eq!(subnet.map(|s| s.ip), Some("203.0.113.10".parse().unwrap()));
+    }
+
+    fn parse_with_web(web: &str) -> Result<Config> {
+        Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:53"
+
+[geoip]
+path = "/path/to/db.mmdb"
+
+[upstreams.alidns]
+type = "doh"
+url = "https://dns.alidns.com/dns-query"
+
+[default]
+upstream = "alidns"
+
+{web}
+"#
+        ))
+    }
+
+    #[test]
+    fn web_is_off_without_a_web_section() {
+        assert!(parse_with_web("").unwrap().web.is_none());
+    }
+
+    #[test]
+    fn web_section_defaults_to_loopback_seven_days_and_no_auth() {
+        let config = parse_with_web("[web]").unwrap();
+        let web = config.web.unwrap();
+        assert_eq!(web.listen, "127.0.0.1:8053".parse().unwrap());
+        assert_eq!(web.retention_days, 7);
+        assert_eq!(web.credentials(), None);
+    }
+
+    #[test]
+    fn web_credentials_need_both_username_and_password() {
+        let err = parse_with_web("[web]\nusername = \"admin\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("username and web.password"), "{err}");
+
+        let config = parse_with_web("[web]\nusername = \"admin\"\npassword = \"secret\"").unwrap();
+        assert_eq!(config.web.unwrap().credentials(), Some(("admin", "secret")));
+    }
+
+    #[test]
+    fn web_retention_days_must_be_1_to_90() {
+        for days in [0, 91] {
+            let err = parse_with_web(&format!("[web]\nretention_days = {days}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("retention_days"), "{err}");
+        }
+        assert!(parse_with_web("[web]\nretention_days = 90").is_ok());
     }
 }
