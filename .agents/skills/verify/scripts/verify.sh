@@ -201,11 +201,12 @@ EOF
     local stall_port=$((port + 1000))
     while port_busy "$stall_port"; do stall_port=$((stall_port + 1)); done
     # A tarpit: accept every TCP connection and hold it open without sending a byte.
+    # The run dir argument is unused; it marks the process as this run's for stop.
     python3 -c 'import socket, sys
 s = socket.create_server(("127.0.0.1", int(sys.argv[1])))
 held = []
 while True:
-    held.append(s.accept()[0])' "$stall_port" > "$dir/evidence/stall.log" 2>&1 &
+    held.append(s.accept()[0])' "$stall_port" "$dir" > "$dir/evidence/stall.log" 2>&1 &
     echo $! > "$dir/stall_pid"
     cat >> "$dir/config.toml" <<EOF
 
@@ -321,7 +322,7 @@ cmd_stop() {
   fi
   if [[ -f "$dir/stall_pid" ]]; then
     pid="$(cat "$dir/stall_pid")"
-    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -q python3; then kill "$pid"; fi
+    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -qF -- "$dir"; then kill "$pid"; fi
     rm -f "$dir/stall_pid"
   fi
   if [[ -e "$CURRENT" && "$(cd "$CURRENT" && pwd -P)" == "$dir" ]]; then rm -f "$CURRENT"; fi
