@@ -356,8 +356,10 @@ fn reply_from_cache(
     let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
     let remaining = ttl_secs.saturating_sub(elapsed);
     age(reply.answers_mut(), elapsed, remaining);
-    age(reply.name_servers_mut(), elapsed, remaining);
-    age(reply.additionals_mut(), elapsed, remaining);
+    // Only the answers may be kept past their own TTLs: the entry's time does not cover
+    // the other sections' records, such as a 30s glue address next to a 3600s answer.
+    count_down(reply.name_servers_mut(), elapsed);
+    count_down(reply.additionals_mut(), elapsed);
     reply
 }
 
@@ -387,11 +389,18 @@ fn set_ttls(records: &mut [Record], ttl: u32) {
     }
 }
 
-/// Reduce each record's TTL by `elapsed`, but not below `remaining`, the entry's time
-/// left in the cache: `min_ttl` can keep an entry longer than its records' own TTLs.
+/// Reduce each answer's TTL by `elapsed`, but not below `remaining`, the entry's time
+/// left in the cache: `min_ttl` can keep an entry longer than its answers' own TTLs.
 fn age(records: &mut [Record], elapsed: u32, remaining: u32) {
     for record in records {
         record.set_ttl(record.ttl().saturating_sub(elapsed).max(remaining));
+    }
+}
+
+/// Reduce each record's TTL by `elapsed`.
+fn count_down(records: &mut [Record], elapsed: u32) {
+    for record in records {
+        record.set_ttl(record.ttl().saturating_sub(elapsed));
     }
 }
 
@@ -547,6 +556,33 @@ mod tests {
 
         let reply = reply_from_cache(&stored, &first, 60, Duration::from_secs(54));
         assert_eq!(reply.answers()[0].ttl(), 6);
+    }
+
+    #[test]
+    fn test_cached_reply_keeps_other_sections_within_their_own_ttls() {
+        // The entry's time comes from the answers; a 30s glue record next to a 3600s
+        // answer must not be served for longer than its own 30s.
+        let first = request(1, "example.com.", RecordType::A);
+        let mut stored = response(&first, ResponseCode::NoError, Some(3600));
+        let glue = Record::from_rdata(
+            Name::from_str("ns.example.com.").unwrap(),
+            30,
+            RData::A(Ipv4Addr::new(5, 6, 7, 8).into()),
+        );
+        stored.add_name_server(glue.clone());
+        stored.add_additional(glue);
+
+        let ttls = |elapsed| {
+            let reply = reply_from_cache(&stored, &first, 3600, Duration::from_secs(elapsed));
+            (
+                reply.answers()[0].ttl(),
+                reply.name_servers()[0].ttl(),
+                reply.additionals()[0].ttl(),
+            )
+        };
+        assert_eq!(ttls(0), (3600, 30, 30));
+        assert_eq!(ttls(10), (3590, 20, 20));
+        assert_eq!(ttls(100), (3500, 0, 0));
     }
 
     #[tokio::test]
