@@ -293,8 +293,55 @@ fn is_private_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+impl GeoIpLookup {
+    /// A lookup over a database with no networks: every address has no country.
+    pub(crate) fn empty() -> Self {
+        // MaxMind DB format: one search tree node whose both records point to "no data",
+        // the data section separator, then the metadata map after its marker.
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(0x40 | s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn uint16(out: &mut Vec<u8>, key: &str, v: u16) {
+            string(out, key);
+            out.push(0xA2);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut db = vec![0, 0, 1, 0, 0, 1];
+        db.extend_from_slice(&[0; 16]);
+        db.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+        db.push(0xE9); // map of 9 entries
+        string(&mut db, "node_count");
+        db.extend_from_slice(&[0xC4, 0, 0, 0, 1]);
+        uint16(&mut db, "record_size", 24);
+        uint16(&mut db, "ip_version", 4);
+        string(&mut db, "database_type");
+        string(&mut db, "Test");
+        string(&mut db, "languages");
+        db.extend_from_slice(&[0x00, 0x04]); // empty array
+        uint16(&mut db, "binary_format_major_version", 2);
+        uint16(&mut db, "binary_format_minor_version", 0);
+        string(&mut db, "build_epoch");
+        db.extend_from_slice(&[0x08, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]);
+        string(&mut db, "description");
+        db.push(0xE1);
+        string(&mut db, "en");
+        string(&mut db, "Test");
+        Self {
+            reader: Arc::new(Reader::from_source(db).expect("valid empty mmdb")),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_empty_lookup_knows_no_country() {
+        let geoip = GeoIpLookup::empty();
+        assert_eq!(geoip.lookup_country("8.8.8.8".parse().unwrap()), None);
+    }
 
     #[test]
     fn test_private_ip_detection() {

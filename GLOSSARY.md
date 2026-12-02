@@ -59,6 +59,14 @@ _Avoid_: prefetch (refreshing before expiry, which Resolute does not do), serve-
 A reply built from an expired cache entry under the optimistic cache. Every record in it carries a short fixed TTL so the client asks again soon.
 _Avoid_: old answer, expired hit
 
+**Leading query**:
+Of identical queries arriving together, the one actually sent upstream.
+_Avoid_: primary, owner
+
+**Coalesced query**:
+A client query that missed the cache while an identical query (same name, type, class, and DNSSEC DO and CD flags) was already being asked upstream, so it waited for that query's result instead of sending its own. It is a query record marked coalesced, carrying the leading query's route.
+_Avoid_: dedup, pending request, duplicate request
+
 **Background refresh**:
-The upstream query a stale answer starts so the next client gets a fresh answer. It is routed, GeoIP-checked, and rate-limited like any query, but nobody waits for it and it is not a query record. At most one runs per name and type; when it fails, the stale entry stays.
+The upstream query a stale answer starts so the next client gets a fresh answer. It is routed, GeoIP-checked, and rate-limited like any query, but nobody waits for it and it is not a query record. At most one runs per cache entry; when it fails, the stale entry stays.
 _Avoid_: prefetch, revalidation

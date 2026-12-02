@@ -1,12 +1,13 @@
 # Response cache
 
-Resolute caches upstream answers by query name and type, then serves repeated queries locally until the TTL ends. The TTL is clamped by `[cache] min_ttl` / `max_ttl`, and `negative_ttl` applies to NXDOMAIN and to NOERROR with no answers. SERVFAIL and other errors are not cached.
+Resolute caches upstream answers by query name, type, and class, kept apart by the DNSSEC DO and CD flags, then serves repeated queries locally until the TTL ends. The TTL is clamped by `[cache] min_ttl` / `max_ttl`, and `negative_ttl` applies to NXDOMAIN and to NOERROR with no answers. SERVFAIL and other errors are not cached.
 
 ## Sub-features
 
 - `cache-hit` serves a repeated query from the cache without contacting an upstream.
 - `cache-reply-shape` makes a cached reply a well-formed DNS response for the question asked.
 - `optimistic-cache` (`[cache] optimistic = true`) answers from an expired entry right away as a stale answer, then refreshes it in the background.
+- `request-coalescing`: with the cache on, identical queries (same cache key: name, type, class, DO and CD flags) that miss the cache while one of them is being asked upstream wait for that leading query and share its outcome.
 
 ## How to get to it (user POV)
 
@@ -32,6 +33,18 @@ Launch with `OPTIMISTIC=1 $V launch` (add `WEB=1` to check the query log, `RATEL
 - **A refresh restarts the entry's life.** Query, wait 6s (stale, refresh), wait 11s more, and query again. Past the first store's 15s it still answers `[STALE]` with the refreshed answer.
 - **Failed refresh keeps the entry.** With `RATELIMIT=1`, expire `example.com`, then use up cloudflare and google with 5 parallel queries for new `*.example.org` names, and query `example.com`. It answers `[STALE]` with no `[REFRESH]` line, because the rate-limited refresh logs only at debug. The next query is `[STALE]` again and starts a refresh that now succeeds.
 - **Query log.** With `WEB=1`, `$V sql 'SELECT name, cached, stale FROM queries'` shows `cached = 1, stale = 1` for stale answers, and no row for refreshes. `$V web /log` labels them `Stale cache`, and `$V web /` shows the `Stale answer rate` card.
+
+## Request coalescing
+
+Launch with `WEB=1 $V launch`. Pick a name nobody has asked in this run, such as `coalesce-<random>.cn` (rule #2, alidns answers NXDOMAIN) or a real uncached name.
+
+- **One upstream query.** Send 10 identical queries at once: `for i in $(seq 10); do dig @127.0.0.1 -p <port> <name> A +tries=1 & done; wait`. The log shows exactly one routing line for the name, and each dig gets its own reply with the same answer. The other nine log `<name> A [COALESCED] => ...` or `<name> A [CACHE] => ...`: a dig that starts after the upstream answered hits the cache, which is correct. Pass when there is at least one `[COALESCED]` line and `[COALESCED]` plus `[CACHE]` lines make nine. A run with no `[COALESCED]` line proves nothing; repeat it with a name whose upstream is slower, such as a real uncached name under rule #1.
+- **Query log and dashboard.** `$V sql "SELECT count(*), sum(coalesced), sum(cached), sum(upstream IS NOT NULL) FROM queries WHERE name = '<name>'"` shows `10|c|9-c|c+1`, with `c` the number of `[COALESCED]` lines: the coalesced rows carry the leading query's route, the cache hits none. `$V web /log` marks the coalesced rows with `Coalesced` and the hits with `Cache`; `$V web /` shows the `Coalesced rate` card. The upstream ranking counts the name once, the rule ranking `c + 1` times.
+- **DNSSEC flags keep queries apart.** Send 5 queries for a new name with `+dnssec` and 5 without, all at once (`dnssec-<random>.cloudflare.com`, default route). The log shows two routing lines for the name, one per flag. The other eight are `[COALESCED]` or `[CACHE]` lines (a dig that starts after its flag's upstream answer hits the cache), with at least one `[COALESCED]`.
+- **A plain answer does not answer a DNSSEC query.** On a fresh run, `$V q plain example.com A`, then `$V q signed example.com A +dnssec`. The second logs a routing line, not `[CACHE]`, and its answer has an `RRSIG` record. A third `+dnssec` query logs `[CACHE]` and still has the `RRSIG`. Use rule #1 (Cloudflare) for this: alidns returns no RRSIG even to `+dnssec`.
+- **RD and the client's subnet keep queries apart.** `dig <new .cn name> +norec`, then the same name twice without `+norec`: the first two log routing lines, the third `[CACHE]`. On the default route (no ECS mode) the client's own ECS reaches the upstream: `www.taobao.com A` with `+subnet=1.2.3.0/24`, then `+subnet=5.6.7.0/24`, then the first again logs two routing lines (often with different answers) and then `[CACHE]`.
+- **Only standard queries are shared.** 5 parallel `dig <new .cn name> SOA +opcode=update +tries=1` produce 5 `Failed to resolve query` warnings (alidns answers UPDATE with HTTP 500) and no `[COALESCED]` or `[CACHE]` line.
+- **Cache off.** With `NOCACHE=1 $V launch`, the same 10 parallel queries produce 10 routing lines and no `[COALESCED]` line.
 
 ## Gotchas
 

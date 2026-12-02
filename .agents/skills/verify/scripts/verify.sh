@@ -13,7 +13,8 @@
 #                              connections and never replies;
 #                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2;
 #                              OPTIMISTIC=1 turns on the optimistic cache with short times: every entry is fresh
-#                              for 5s (max_ttl = negative_ttl = 5), stale answers carry TTL 7, max age 10s)
+#                              for 5s (max_ttl = negative_ttl = 5), stale answers carry TTL 7, max age 10s;
+#                              NOCACHE=1 sets [cache] enabled = false)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
@@ -69,7 +70,8 @@ cmd_launch() {
     cloudflare_limit=$'max_qps = 2\nfallback = "google"'
     google_limit="max_qps = 2"
   fi
-  local cache_extra=""
+  local cache_enabled=true cache_extra=""
+  [[ "${NOCACHE:-0}" == 1 ]] && cache_enabled=false
   if [[ "${OPTIMISTIC:-0}" == 1 ]]; then
     cache_extra=$'min_ttl = 1\nmax_ttl = 5\nnegative_ttl = 5\noptimistic = true\noptimistic_answer_ttl = 7\noptimistic_max_age = 10'
   fi
@@ -116,7 +118,7 @@ log_level = "info"
 path = "$mmdb"
 
 [cache]
-enabled = true
+enabled = $cache_enabled
 $cache_extra
 
 [upstreams.alidns]

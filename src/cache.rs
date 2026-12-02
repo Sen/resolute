@@ -5,8 +5,9 @@
 //! With `optimistic` on, an expired entry is kept for `optimistic_max_age` more and
 //! answers as a stale answer while the router refreshes it in the background.
 
-use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::{Record, RecordType};
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
+use hickory_proto::rr::{DNSClass, Record, RecordType};
 use moka::Expiry;
 use moka::future::Cache;
 use std::collections::HashSet;
@@ -18,8 +19,24 @@ use tracing::{debug, trace};
 use crate::config::CacheConfig;
 use crate::domain_list::normalize_name;
 
-/// Cache key: (domain_name, query_type)
-type CacheKey = (String, RecordType);
+/// What makes two requests the same question, with the same answer: the cache and the
+/// router's request coalescing share an answer only between requests with equal keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    /// Lowercase, without the trailing dot
+    name: String,
+    query_type: RecordType,
+    query_class: DNSClass,
+    /// The EDNS DO bit: the client asks for DNSSEC records (RRSIGs) in the answer
+    dnssec_ok: bool,
+    /// The CD bit: the client asks the upstream not to validate DNSSEC
+    checking_disabled: bool,
+    /// The RD bit: without it the upstream does not resolve the name for the client
+    recursion_desired: bool,
+    /// The client's own EDNS Client Subnet, which reaches the upstream on a route
+    /// without an ECS mode and can change the answer
+    client_subnet: Option<ClientSubnet>,
+}
 
 /// A cached upstream response and when it was stored
 #[derive(Clone, Debug)]
@@ -155,22 +172,33 @@ impl DnsCache {
         }
 
         let key = Self::make_key(request)?;
-        let hit = match self.cache.get(&key).await {
-            Some(cached) => self.hit(&cached, request, now),
-            None => None,
-        };
-
+        let hit = self.find(&key, request, now).await;
         match &hit {
             Some(hit) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                trace!("Cache HIT: {} {:?} stale={}", key.0, key.1, hit.stale);
+                trace!("Cache HIT: {:?} stale={}", key, hit.stale);
             }
             None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                trace!("Cache MISS: {} {:?}", key.0, key.1);
+                trace!("Cache MISS: {:?}", key);
             }
         }
         hit
+    }
+
+    /// Look up `request` like `lookup` again, for a query that already missed the cache:
+    /// not counted in the statistics a second time.
+    pub async fn look_again(&self, request: &Message) -> Option<CacheHit> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let key = Self::make_key(request)?;
+        self.find(&key, request, Instant::now()).await
+    }
+
+    async fn find(&self, key: &CacheKey, request: &Message, now: Instant) -> Option<CacheHit> {
+        let cached = self.cache.get(key).await?;
+        self.hit(&cached, request, now)
     }
 
     /// The reply `cached` gives `request` at `now`, or `None` when it may no longer answer.
@@ -193,7 +221,7 @@ impl DnsCache {
         })
     }
 
-    /// Claim the background refresh of `request`'s name and type, or `None` when one is
+    /// Claim the background refresh of `request`'s cache entry, or `None` when one is
     /// already running. The refresh counts as running until the guard is dropped.
     pub fn start_refresh(&self, request: &Message) -> Option<RefreshGuard> {
         let key = Self::make_key(request)?;
@@ -216,27 +244,21 @@ impl DnsCache {
         };
 
         let Some(ttl) = self.calculate_ttl(response) else {
-            trace!(
-                "Not caching {} {:?}: {:?}",
-                key.0,
-                key.1,
-                response.response_code()
-            );
+            trace!("Not caching {:?}: {:?}", key, response.response_code());
             return;
         };
 
         if ttl == 0 {
             // An answer that must not be cached also replaces an expired one: a stale
             // entry must not keep answering for a name the upstream now says is gone.
-            trace!("Not caching {} {:?}: TTL is 0", key.0, key.1);
+            trace!("Not caching {:?}: TTL is 0", key);
             self.cache.invalidate(&key).await;
             return;
         }
 
         trace!(
-            "Cached {} {:?} for {}s ({} records)",
-            key.0,
-            key.1,
+            "Cached {:?} for {}s ({} records)",
+            key,
             ttl,
             response.answers().len()
         );
@@ -282,13 +304,33 @@ impl DnsCache {
         Some(min_ttl.clamp(self.config.min_ttl, self.config.max_ttl))
     }
 
-    /// Cache key from the request's first question: (normalized name, type)
-    fn make_key(request: &Message) -> Option<CacheKey> {
-        let query = request.queries().first()?;
-        Some((
-            normalize_name(&query.name().to_string()),
-            query.query_type(),
-        ))
+    /// Cache key from the request's question and its DNSSEC flags. `None` for anything
+    /// but a standard query with one question: an UPDATE or NOTIFY names a zone in that
+    /// section, and two different ones must never share an answer.
+    pub fn make_key(request: &Message) -> Option<CacheKey> {
+        let [query] = request.queries() else {
+            return None;
+        };
+        if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+            return None;
+        }
+        Some(CacheKey {
+            name: normalize_name(&query.name().to_string()),
+            query_type: query.query_type(),
+            query_class: query.query_class(),
+            dnssec_ok: request
+                .extensions()
+                .as_ref()
+                .is_some_and(|edns| edns.flags().dnssec_ok),
+            checking_disabled: request.checking_disabled(),
+            recursion_desired: request.recursion_desired(),
+            client_subnet: request.extensions().as_ref().and_then(|edns| {
+                match edns.option(EdnsCode::Subnet) {
+                    Some(EdnsOption::Subnet(subnet)) => Some(*subnet),
+                    _ => None,
+                }
+            }),
+        })
     }
 
     /// Get cache statistics
@@ -310,7 +352,7 @@ fn reply_from_cache(
     ttl_secs: u32,
     elapsed: Duration,
 ) -> Message {
-    let mut reply = reply_to(cached, request);
+    let mut reply = reply_to(cached.clone(), request);
     let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
     let remaining = ttl_secs.saturating_sub(elapsed);
     age(reply.answers_mut(), elapsed, remaining);
@@ -323,7 +365,7 @@ fn reply_from_cache(
 /// set to `answer_ttl`. The AD flag is cleared: the upstream validated the records for
 /// their TTL, and their signatures may have expired since (RFC 4035 section 3.2.3).
 fn stale_reply(cached: &Message, request: &Message, answer_ttl: u32) -> Message {
-    let mut reply = reply_to(cached, request);
+    let mut reply = reply_to(cached.clone(), request);
     reply.set_authentic_data(false);
     set_ttls(reply.answers_mut(), answer_ttl);
     set_ttls(reply.name_servers_mut(), answer_ttl);
@@ -331,9 +373,8 @@ fn stale_reply(cached: &Message, request: &Message, answer_ttl: u32) -> Message 
     reply
 }
 
-/// A copy of `cached` with `request`'s ID, RD flag, and question.
-fn reply_to(cached: &Message, request: &Message) -> Message {
-    let mut reply = cached.clone();
+/// `reply` with `request`'s ID, RD flag, and question.
+pub fn reply_to(mut reply: Message, request: &Message) -> Message {
     reply.set_id(request.id());
     reply.set_recursion_desired(request.recursion_desired());
     *reply.queries_mut() = request.queries().to_vec();
@@ -379,7 +420,7 @@ impl CacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::op::{Edns, Query};
     use hickory_proto::rr::{Name, RData};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
@@ -694,6 +735,95 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(cache.lookup(&first).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_dnssec_flags_and_class_keep_answers_apart() {
+        // A plain answer has no RRSIGs, so it must not answer a client that asked for them.
+        let cache = DnsCache::new(config());
+        let plain = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&plain, &response(&plain, ResponseCode::NoError, Some(300)))
+            .await;
+
+        let mut dnssec_ok = request(2, "example.com.", RecordType::A);
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        dnssec_ok.set_edns(edns);
+        assert!(cache.lookup(&dnssec_ok).await.is_none());
+
+        let mut checking_disabled = request(3, "example.com.", RecordType::A);
+        checking_disabled.set_checking_disabled(true);
+        assert!(cache.lookup(&checking_disabled).await.is_none());
+
+        let mut chaos = request(4, "example.com.", RecordType::A);
+        chaos.queries_mut()[0].set_query_class(DNSClass::CH);
+        assert!(cache.lookup(&chaos).await.is_none());
+
+        let mut no_recursion = request(5, "example.com.", RecordType::A);
+        no_recursion.set_recursion_desired(false);
+        assert!(cache.lookup(&no_recursion).await.is_none());
+
+        // EDNS without the DO bit asks the same question as no EDNS at all
+        let mut plain_edns = request(6, "example.com.", RecordType::A);
+        plain_edns.set_edns(Edns::new());
+        assert!(cache.lookup(&plain_edns).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_client_subnets_keep_answers_apart() {
+        let with_subnet = |id, subnet: &str| {
+            let mut request = request(id, "example.com.", RecordType::A);
+            let mut edns = Edns::new();
+            edns.options_mut()
+                .insert(EdnsOption::Subnet(subnet.parse().unwrap()));
+            request.set_edns(edns);
+            request
+        };
+        let cache = DnsCache::new(config());
+        let first = with_subnet(1, "1.2.3.0/24");
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+
+        assert!(cache.lookup(&with_subnet(2, "1.2.3.0/24")).await.is_some());
+        assert!(cache.lookup(&with_subnet(3, "5.6.7.0/24")).await.is_none());
+        assert!(cache.lookup(&with_subnet(4, "1.2.0.0/16")).await.is_none());
+        assert!(
+            cache
+                .lookup(&request(5, "example.com.", RecordType::A))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_only_a_standard_query_with_one_question_is_cached() {
+        let cache = DnsCache::new(config());
+        // An UPDATE's zone section looks like a question for the zone's SOA
+        let mut update = request(1, "example.com.", RecordType::SOA);
+        update.set_op_code(OpCode::Update);
+        cache
+            .store(&update, &response(&update, ResponseCode::NoError, None))
+            .await;
+        assert!(cache.lookup(&update).await.is_none());
+        let soa = request(2, "example.com.", RecordType::SOA);
+        assert!(cache.lookup(&soa).await.is_none());
+
+        let mut two_questions = request(3, "example.com.", RecordType::A);
+        two_questions.add_query(Query::query(
+            Name::from_str("example.org.").unwrap(),
+            RecordType::A,
+        ));
+        cache
+            .store(
+                &two_questions,
+                &response(&two_questions, ResponseCode::NoError, Some(300)),
+            )
+            .await;
+        assert!(cache.lookup(&two_questions).await.is_none());
+        let first_only = request(4, "example.com.", RecordType::A);
+        assert!(cache.lookup(&first_only).await.is_none());
     }
 
     #[test]

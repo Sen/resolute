@@ -32,10 +32,15 @@ pub struct QueryRecord {
     /// Lowercase, without the trailing dot
     pub name: String,
     pub query_type: String,
-    /// How the query was routed; `None` when the cache answered it
+    /// How the query was routed; `None` when the cache answered it, or when it was a
+    /// coalesced query whose leading query ended without an answer
     pub route: Option<RouteRecord>,
+    /// The cache answered: directly, or for the leading query a coalesced query waited for
+    pub cached: bool,
     /// The cache answered with a stale answer from an expired entry
     pub stale: bool,
+    /// A coalesced query: it waited for the leading query and carries its route
+    pub coalesced: bool,
     /// Response code, as in the routing log line (`NoError`, `NXDomain`, `ServFail`)
     pub rcode: String,
     /// Answer IPs with their countries, `1.2.3.4(US), ...`; empty when there are none
@@ -99,6 +104,14 @@ impl QueryLog {
             .spawn(move || run_writer(conn, receiver, retention_ms, &writer_drops))
             .context("Failed to start the query log writer")?;
         Ok(Self { sender, drops })
+    }
+
+    /// A log whose records arrive on the returned receiver instead of a database.
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, Receiver<QueryRecord>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let drops = Arc::default();
+        (Self { sender, drops }, receiver)
     }
 
     /// Queue a record for writing; drops it when the writer is behind.
@@ -197,7 +210,8 @@ fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             duration_ms INTEGER NOT NULL,
             overflow_from TEXT,
             rate_limited INTEGER NOT NULL DEFAULT 0,
-            stale INTEGER NOT NULL DEFAULT 0
+            stale INTEGER NOT NULL DEFAULT 0,
+            coalesced INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);",
     )?;
@@ -206,6 +220,8 @@ fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     add_missing_column(&tx, "rate_limited", "INTEGER NOT NULL DEFAULT 0")?;
     // ...and one created before the optimistic cache lacks this one
     add_missing_column(&tx, "stale", "INTEGER NOT NULL DEFAULT 0")?;
+    // ...and one created before request coalescing lacks this one
+    add_missing_column(&tx, "coalesced", "INTEGER NOT NULL DEFAULT 0")?;
     tx.commit()
 }
 
@@ -230,8 +246,9 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
         let mut stmt = tx.prepare_cached(
             "INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index, matched,
                 upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
-                rate_limited, stale)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                rate_limited, stale, coalesced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18)",
         )?;
         for r in records {
             let route = r.route.as_ref();
@@ -240,7 +257,7 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
                 r.client.to_string(),
                 r.name,
                 r.query_type,
-                route.is_none(),
+                r.cached,
                 route.and_then(|x| x.rule_index),
                 route.and_then(|x| x.matched.as_deref()),
                 route.map(|x| x.upstream.as_str()),
@@ -253,6 +270,7 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
                 route.and_then(|x| x.overflow_from.as_deref()),
                 route.is_some_and(|x| x.rate_limited),
                 r.stale,
+                r.coalesced,
             ])?;
         }
     }
@@ -293,7 +311,7 @@ pub struct Ranked {
     pub count: i64,
 }
 
-/// Queries sent through one upstream and proxy.
+/// Queries sent through one upstream and proxy (coalesced queries were not sent).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamStat {
     pub upstream: String,
@@ -302,7 +320,7 @@ pub struct UpstreamStat {
     pub avg_ms: f64,
 }
 
-/// Queries routed by one rule (`None` is the default route).
+/// Queries routed by one rule (`None` is the default route), coalesced ones included.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleStat {
     pub rule_index: Option<u32>,
@@ -310,12 +328,13 @@ pub struct RuleStat {
     pub count: i64,
 }
 
-/// Queries in one hour, split by who answered.
+/// Queries in one hour, split by who answered; coalesced queries are in neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HourCount {
     /// Start of the hour, in Unix milliseconds
     pub hour_ms: i64,
     pub cached: i64,
+    /// Queries actually sent to an upstream
     pub upstream: i64,
 }
 
@@ -326,8 +345,10 @@ pub struct Dashboard {
     pub cached: i64,
     /// Cache hits that were stale answers
     pub stale: i64,
+    /// Coalesced queries: they waited for a leading query instead of being sent
+    pub coalesced: i64,
     pub failed: i64,
-    /// Average duration of queries that went to an upstream
+    /// Average duration of leading queries, the ones actually sent to an upstream
     pub avg_upstream_ms: Option<f64>,
     /// Only hours that have records, oldest first
     pub hourly: Vec<HourCount>,
@@ -340,13 +361,17 @@ pub struct Dashboard {
 
 const TOP_N: u32 = 10;
 const FAILED: &str = "ServFail";
+/// The records of queries actually sent to an upstream
+const SENT: &str = "cached = 0 AND rate_limited = 0 AND coalesced = 0";
 
 pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
-    let (total, cached, stale, failed, avg_upstream_ms) = conn.query_row(
-        "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(stale), 0),
-            coalesce(sum(rcode = ?2), 0),
-            avg(CASE WHEN cached = 0 AND rate_limited = 0 THEN duration_ms END)
-         FROM queries WHERE time_ms >= ?1",
+    let (total, cached, stale, coalesced, failed, avg_upstream_ms) = conn.query_row(
+        &format!(
+            "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(stale), 0),
+                coalesce(sum(coalesced), 0), coalesce(sum(rcode = ?2), 0),
+                avg(CASE WHEN {SENT} THEN duration_ms END)
+             FROM queries WHERE time_ms >= ?1"
+        ),
         params![since_ms, FAILED],
         |row| {
             Ok((
@@ -355,14 +380,17 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         },
     )?;
 
     let hourly = collect(
         conn,
-        "SELECT time_ms / ?2 * ?2 AS hour, sum(cached), sum(cached = 0 AND rate_limited = 0)
-         FROM queries WHERE time_ms >= ?1 GROUP BY hour ORDER BY hour",
+        &format!(
+            "SELECT time_ms / ?2 * ?2 AS hour, sum(cached), sum({SENT})
+             FROM queries WHERE time_ms >= ?1 GROUP BY hour ORDER BY hour"
+        ),
         params![since_ms, HOUR_MS],
         |row| {
             Ok(HourCount {
@@ -402,9 +430,11 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     )?;
     let upstreams = collect(
         conn,
-        "SELECT upstream, proxy, count(*) AS n, avg(duration_ms) FROM queries
-         WHERE time_ms >= ?1 AND cached = 0 AND rate_limited = 0
-         GROUP BY upstream, proxy ORDER BY n DESC, upstream LIMIT ?2",
+        &format!(
+            "SELECT upstream, proxy, count(*) AS n, avg(duration_ms) FROM queries
+             WHERE time_ms >= ?1 AND {SENT}
+             GROUP BY upstream, proxy ORDER BY n DESC, upstream LIMIT ?2"
+        ),
         params![since_ms, TOP_N],
         |row| {
             Ok(UpstreamStat {
@@ -418,7 +448,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     let rules = collect(
         conn,
         "SELECT rule_index, max(coalesce(overflow_from, upstream)), count(*) AS n FROM queries
-         WHERE time_ms >= ?1 AND cached = 0
+         WHERE time_ms >= ?1 AND upstream IS NOT NULL
          GROUP BY rule_index ORDER BY n DESC, rule_index LIMIT ?2",
         params![since_ms, TOP_N],
         |row| {
@@ -434,6 +464,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
         total,
         cached,
         stale,
+        coalesced,
         failed,
         avg_upstream_ms,
         hourly,
@@ -483,7 +514,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
     let sql = format!(
         "SELECT id, time_ms, client, name, query_type, cached, rule_index, matched,
             upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
-            rate_limited, stale
+            rate_limited, stale, coalesced
          FROM queries
          WHERE id < ?1 AND {status}
            AND (?2 = '' OR instr(name, ?2) > 0 OR instr(client, ?2) > 0)
@@ -502,20 +533,19 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
             query.client
         ],
         |row| {
-            let cached: bool = row.get(5)?;
             let client: String = row.get(2)?;
-            let route = if cached {
-                None
-            } else {
-                Some(RouteRecord {
+            let upstream: Option<String> = row.get(8)?;
+            let route = match upstream {
+                None => None,
+                Some(upstream) => Some(RouteRecord {
                     rule_index: row.get(6)?,
                     matched: row.get(7)?,
-                    upstream: row.get(8)?,
+                    upstream,
                     proxy: row.get(9)?,
                     ecs: row.get(10)?,
                     overflow_from: row.get(15)?,
                     rate_limited: row.get(16)?,
-                })
+                }),
             };
             Ok(LogEntry {
                 id: row.get(0)?,
@@ -531,7 +561,9 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     name: row.get(3)?,
                     query_type: row.get(4)?,
                     route,
+                    cached: row.get(5)?,
                     stale: row.get(17)?,
+                    coalesced: row.get(18)?,
                     rcode: row.get(11)?,
                     answers: row.get(12)?,
                     error: row.get(13)?,
@@ -572,7 +604,9 @@ pub(crate) mod tests {
                 overflow_from: None,
                 rate_limited: false,
             }),
+            cached: false,
             stale: false,
+            coalesced: false,
             rcode: "NoError".to_string(),
             answers: "1.2.3.4(CN)".to_string(),
             error: None,
@@ -582,6 +616,7 @@ pub(crate) mod tests {
 
     fn cached(mut r: QueryRecord) -> QueryRecord {
         r.route = None;
+        r.cached = true;
         r.duration_ms = 0;
         r
     }
@@ -590,6 +625,24 @@ pub(crate) mod tests {
         QueryRecord {
             stale: true,
             ..cached(r)
+        }
+    }
+
+    /// A follower of `r`'s leading query: same route, its own wait.
+    fn coalesced(r: QueryRecord) -> QueryRecord {
+        QueryRecord {
+            coalesced: true,
+            duration_ms: 25,
+            ..r
+        }
+    }
+
+    /// A coalesced query whose leading query ended without an answer: no route, no cache.
+    fn orphaned(r: QueryRecord) -> QueryRecord {
+        QueryRecord {
+            route: None,
+            error: Some("the leading query ended without an answer".to_string()),
+            ..coalesced(failed(r))
         }
     }
 
@@ -649,6 +702,9 @@ pub(crate) mod tests {
             overflowed(record("d.cn", "192.168.1.7", 4_000)),
             rate_limited(record("e.cn", "192.168.1.8", 5_000)),
             stale(record("f.cn", "192.168.1.9", 6_000)),
+            coalesced(record("g.cn", "192.168.1.10", 7_000)),
+            coalesced(cached(record("h.cn", "192.168.1.11", 8_000))),
+            orphaned(record("i.cn", "192.168.1.12", 9_000)),
         ];
         let conn = db(&records);
         let found: Vec<_> = search(
@@ -671,7 +727,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schema_adds_rate_limit_and_stale_columns_to_a_log_created_before_them() {
+    fn schema_adds_rate_limit_stale_and_coalesced_columns_to_a_log_created_before_them() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE queries (
@@ -688,9 +744,10 @@ pub(crate) mod tests {
         let written = [
             rate_limited(overflowed(record("a.cn", "192.168.1.5", 1))),
             stale(record("b.cn", "192.168.1.5", 2)),
+            coalesced(record("c.cn", "192.168.1.5", 3)),
         ];
         insert(&mut conn, &written).unwrap();
-        assert_eq!(page(&conn, "", Status::All, None), ["b.cn", "a.cn"]);
+        assert_eq!(page(&conn, "", Status::All, None), ["c.cn", "b.cn"]);
         let columns: (Option<String>, bool) = conn
             .query_row(
                 "SELECT overflow_from, rate_limited FROM queries WHERE name = 'a.cn'",
@@ -705,6 +762,14 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(stale);
+        let coalesced: bool = conn
+            .query_row(
+                "SELECT coalesced FROM queries WHERE name = 'c.cn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(coalesced);
     }
 
     #[test]
@@ -765,6 +830,28 @@ pub(crate) mod tests {
         ]);
         assert_eq!(page(&conn, "", Status::Cached, None), ["hit.test"]);
         assert_eq!(page(&conn, "", Status::Failed, None), ["bad.test"]);
+    }
+
+    #[test]
+    fn a_coalesced_query_left_without_an_answer_is_a_failure_not_a_cache_hit() {
+        let conn = db(&[
+            record("a.cn", "10.0.0.1", 1),
+            orphaned(record("a.cn", "10.0.0.2", 2)),
+        ]);
+
+        let d = dashboard(&conn, 0).unwrap();
+        assert_eq!((d.total, d.cached, d.coalesced, d.failed), (2, 0, 1, 1));
+        assert_eq!(d.hourly[0].cached, 0);
+        // Not routed, so it is in no rule's count
+        assert_eq!(
+            d.rules,
+            [RuleStat {
+                rule_index: Some(1),
+                upstream: "alidns".to_string(),
+                count: 1
+            }]
+        );
+        assert!(page(&conn, "", Status::Cached, None).is_empty());
     }
 
     #[test]
@@ -896,6 +983,39 @@ pub(crate) mod tests {
         ]);
         let d = dashboard(&conn, 0).unwrap();
         assert_eq!((d.total, d.cached, d.stale), (3, 2, 1));
+    }
+
+    #[test]
+    fn dashboard_counts_coalesced_queries_for_rules_but_not_for_upstreams() {
+        let mut leading = record("a.cn", "10.0.0.1", 1);
+        leading.duration_ms = 100;
+        let conn = db(&[
+            leading.clone(),
+            coalesced(leading.clone()),
+            coalesced(leading),
+            cached(record("a.cn", "10.0.0.1", 2)),
+        ]);
+
+        let d = dashboard(&conn, 0).unwrap();
+
+        assert_eq!((d.total, d.cached, d.coalesced), (4, 1, 2));
+        // Only the leading query was sent, so only it counts toward upstream time and load
+        assert_eq!(d.avg_upstream_ms, Some(100.0));
+        assert_eq!((d.hourly[0].upstream, d.hourly[0].cached), (1, 1));
+        let upstreams: Vec<_> = d
+            .upstreams
+            .iter()
+            .map(|u| (u.upstream.as_str(), u.count, u.avg_ms))
+            .collect();
+        assert_eq!(upstreams, [("alidns", 1, 100.0)]);
+        assert_eq!(
+            d.rules,
+            [RuleStat {
+                rule_index: Some(1),
+                upstream: "alidns".into(),
+                count: 3
+            }]
+        );
     }
 
     #[test]

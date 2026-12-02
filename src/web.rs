@@ -187,11 +187,12 @@ struct DashboardPage {
 
 impl DashboardPage {
     /// The number cards at the top: (label, value)
-    fn cards(&self) -> [(&'static str, String); 5] {
+    fn cards(&self) -> [(&'static str, String); 6] {
         [
             ("Queries", self.d.total.to_string()),
             ("Cache hit rate", self.percent(self.d.cached)),
             ("Stale answer rate", self.percent(self.d.stale)),
+            ("Coalesced rate", self.percent(self.d.coalesced)),
             ("Failure rate", self.percent(self.d.failed)),
             ("Avg upstream time", self.avg_upstream()),
         ]
@@ -408,8 +409,12 @@ struct Row {
     name: String,
     query_type: String,
     route: Option<String>,
+    /// Answered from the cache
+    cached: bool,
     /// A cache hit that was a stale answer
     stale: bool,
+    /// Waited for the leading query instead of being sent
+    coalesced: bool,
     upstream: Option<String>,
     ecs: Option<String>,
     result: String,
@@ -448,7 +453,9 @@ impl From<LogEntry> for Row {
             name: r.name,
             query_type: r.query_type,
             route,
+            cached: r.cached,
             stale: r.stale,
+            coalesced: r.coalesced,
             upstream,
             ecs,
             result: if r.answers.is_empty() {
@@ -754,6 +761,56 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("rule#1"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn coalesced_queries_show_as_a_rate_and_a_mark_in_the_log() {
+        let now = now_ms();
+        let leading = record("a.cn", "10.0.0.1", now);
+        let follower = QueryRecord {
+            coalesced: true,
+            ..record("a.cn", "10.0.0.2", now)
+        };
+        let (base, _dir) = start(vec![leading, follower], None).await;
+
+        let dashboard = reqwest::get(format!("{base}/"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let card = dashboard
+            .split("Coalesced rate")
+            .nth(1)
+            .expect("a Coalesced rate card");
+        assert!(card.trim_start().starts_with("</div>"), "{card}");
+        assert!(card.contains("50.0%"), "{card}");
+
+        let log = reqwest::get(format!("{base}/log"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(log.matches(">Coalesced</span>").count(), 1, "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_coalesced_query_left_without_an_answer_is_not_shown_as_a_cache_hit() {
+        let mut orphaned = record("a.cn", "10.0.0.2", now_ms());
+        orphaned.route = None;
+        orphaned.coalesced = true;
+        orphaned.rcode = "ServFail".to_string();
+        let (base, _dir) = start(vec![orphaned], None).await;
+
+        let log = reqwest::get(format!("{base}/log"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(log.matches(">Coalesced</span>").count(), 1, "{log}");
+        assert!(!log.contains(">Cache</span>"), "{log}");
     }
 
     #[tokio::test]

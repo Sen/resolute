@@ -3,13 +3,15 @@
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
+use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+use tokio::sync::watch;
 use tracing::{debug, info, trace, warn};
 
-use crate::cache::{DnsCache, RefreshGuard};
+use crate::cache::{CacheHit, CacheKey, DnsCache, RefreshGuard, reply_to};
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
 use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
@@ -84,8 +86,13 @@ impl Route {
             && self.edns_subnet == other.edns_subnet
     }
 
-    /// Attach this route's ECS (the only place ECS is added) and send the query.
+    /// Attach this route's ECS (the only place ECS is added) and send the query. The
+    /// client's DNS Cookie is dropped: it belongs to the client and Resolute, and an
+    /// upstream echoing it would put one client's cookie in an answer shared with others.
     async fn query(&self, mut message: Message) -> Result<Message> {
+        if let Some(edns) = message.extensions_mut() {
+            edns.options_mut().remove(EdnsCode::Cookie);
+        }
         if let Some(subnet) = &self.edns_subnet {
             add_edns_client_subnet(&mut message, subnet);
         }
@@ -348,6 +355,55 @@ pub struct Router {
     cache: DnsCache,
     /// Where each answered query is recorded, when the web dashboard is on
     query_log: Option<QueryLog>,
+    /// Leading queries being asked upstream, for coalescing identical ones
+    in_flight: InFlight,
+}
+
+/// Client queries that missed the cache and are being asked upstream, by cache key.
+/// Each holds the receiver its leading query publishes the outcome on.
+type InFlight = Mutex<HashMap<CacheKey, watch::Receiver<Option<Forwarded>>>>;
+
+/// How a client query that missed the cache takes part in coalescing.
+enum Joined<'a> {
+    /// The cache is off: the query is asked on its own
+    Alone,
+    Lead(Leading<'a>),
+    /// An identical query is being asked: wait for its outcome
+    Follow(watch::Receiver<Option<Forwarded>>),
+}
+
+/// The leading query of one cache key, until dropped. Followers still waiting when it
+/// is dropped without `finish` (its task was cancelled or panicked) get no outcome.
+struct Leading<'a> {
+    in_flight: &'a InFlight,
+    key: CacheKey,
+    outcome: watch::Sender<Option<Forwarded>>,
+}
+
+impl Leading<'_> {
+    /// Hand `forwarded` to every follower.
+    fn finish(self, forwarded: Forwarded) {
+        self.outcome.send_replace(Some(forwarded));
+    }
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        lock(self.in_flight).remove(&self.key);
+    }
+}
+
+/// A poisoned lock only means another thread panicked mid-update; the map stays usable.
+fn lock(
+    in_flight: &InFlight,
+) -> MutexGuard<'_, HashMap<CacheKey, watch::Receiver<Option<Forwarded>>>> {
+    in_flight.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The outcome a leading query hands its followers, or `None` when it ended without one.
+async fn leader_outcome(mut outcome: watch::Receiver<Option<Forwarded>>) -> Option<Forwarded> {
+    let forwarded = outcome.wait_for(Option::is_some).await.ok()?;
+    forwarded.as_ref().map(Forwarded::share)
 }
 
 impl Router {
@@ -376,11 +432,14 @@ impl Router {
             geoip: Arc::new(geoip),
             cache,
             query_log,
+            in_flight: InFlight::default(),
         })
     }
 
     /// Resolve a DNS query from `client`, and record it in the query log.
-    /// A stale answer from the cache starts a background refresh of that query.
+    /// A stale answer from the cache starts a background refresh of that query. With the
+    /// cache on, a query that misses it while an identical one is being asked upstream
+    /// waits for that leading query and shares its outcome (a coalesced query).
     pub async fn resolve(self: &Arc<Self>, request: &Message, client: IpAddr) -> Result<Message> {
         let started = Instant::now();
         let time_ms = now_ms();
@@ -394,7 +453,9 @@ impl Router {
         trace!("Resolving {} {:?}", query_name, query_type);
 
         let record = |route: Option<RouteRecord>,
+                      cached: bool,
                       stale: bool,
+                      coalesced: bool,
                       rcode: ResponseCode,
                       answers: &[String],
                       error: Option<String>| {
@@ -405,7 +466,9 @@ impl Router {
                     name: normalize_name(&query_name),
                     query_type: format!("{:?}", query_type),
                     route,
+                    cached,
                     stale,
+                    coalesced,
                     rcode: format!("{:?}", rcode),
                     answers: answers.join(", "),
                     error,
@@ -414,7 +477,7 @@ impl Router {
             }
         };
 
-        if let Some(hit) = self.cache.lookup(request).await {
+        let serve_hit = |hit: CacheHit| {
             let answers = self.describe_answers(&hit.reply);
             info!(
                 "{} {:?} [{}] => {}",
@@ -423,7 +486,15 @@ impl Router {
                 if hit.stale { "STALE" } else { "CACHE" },
                 result_text(&hit.reply, &answers)
             );
-            record(None, hit.stale, hit.reply.response_code(), &answers, None);
+            record(
+                None,
+                true,
+                hit.stale,
+                false,
+                hit.reply.response_code(),
+                &answers,
+                None,
+            );
             if hit.stale
                 && let Some(refresh) = self.cache.start_refresh(request)
             {
@@ -432,32 +503,135 @@ impl Router {
                 let query = query.clone();
                 tokio::spawn(async move { router.refresh(&request, &query, refresh).await });
             }
-            return Ok(hit.reply);
+            hit.reply
+        };
+        let log_coalesced = |result: &str| {
+            info!(
+                "{} {:?} [COALESCED] => {}",
+                query_name.trim_end_matches('.'),
+                query_type,
+                result
+            );
+        };
+
+        if let Some(hit) = self.cache.lookup(request).await {
+            return Ok(serve_hit(hit));
         }
 
-        match self.forward(request, query, Origin::Client).await {
+        let (forwarded, coalesced) = match self.join_in_flight(request) {
+            Joined::Follow(outcome) => match leader_outcome(outcome).await {
+                Some(forwarded) => (forwarded, true),
+                None => {
+                    let error = "the leading query ended without an answer";
+                    log_coalesced("ServFail");
+                    let rcode = ResponseCode::ServFail;
+                    record(
+                        None,
+                        false,
+                        false,
+                        true,
+                        rcode,
+                        &[],
+                        Some(error.to_string()),
+                    );
+                    anyhow::bail!(error);
+                }
+            },
+            Joined::Alone => (self.forward(request, query, Origin::Client).await, false),
+            Joined::Lead(leading) => {
+                // The query this one missed the cache behind may have finished since
+                if let Some(hit) = self.cache.look_again(request).await {
+                    let answers = self.describe_answers(&hit.reply);
+                    leading.finish(Forwarded::Answered {
+                        by: AnsweredBy::Cache { stale: hit.stale },
+                        response: hit.reply.clone(),
+                        answers,
+                    });
+                    return Ok(serve_hit(hit));
+                }
+                let forwarded = self.forward(request, query, Origin::Client).await;
+                if let Forwarded::Answered { response, .. } = &forwarded {
+                    // Before the followers go, so a query arriving after them hits the cache
+                    self.cache.store(request, response).await;
+                }
+                leading.finish(forwarded.share());
+                (forwarded, false)
+            }
+        };
+
+        match forwarded {
             Forwarded::Answered {
-                route,
-                mut response,
+                by,
+                response,
                 answers,
             } => {
-                response.set_id(request.id());
-                record(Some(route), false, response.response_code(), &answers, None);
-                self.cache.store(request, &response).await;
-                Ok(response)
+                let reply = reply_to(response, request);
+                if coalesced {
+                    log_coalesced(&result_text(&reply, &answers));
+                }
+                let rcode = reply.response_code();
+                let (route, cached, stale) = match by {
+                    AnsweredBy::Upstream(route) => (Some(route), false, false),
+                    AnsweredBy::Cache { stale } => (None, true, stale),
+                };
+                record(route, cached, stale, coalesced, rcode, &answers, None);
+                Ok(reply)
             }
             Forwarded::RateLimited(route) => {
+                if coalesced {
+                    log_coalesced("ServFail");
+                }
                 let error =
                     "rate limit used up on every upstream of the fallback chain".to_string();
-                record(Some(route), false, ResponseCode::ServFail, &[], Some(error));
+                let rcode = ResponseCode::ServFail;
+                record(
+                    Some(route),
+                    false,
+                    false,
+                    coalesced,
+                    rcode,
+                    &[],
+                    Some(error),
+                );
                 Ok(error_response(request, ResponseCode::ServFail))
             }
             Forwarded::Failed(route, e) => {
+                if coalesced {
+                    log_coalesced("ServFail");
+                }
                 let error = format!("{:#}", e);
-                record(Some(route), false, ResponseCode::ServFail, &[], Some(error));
+                let rcode = ResponseCode::ServFail;
+                record(
+                    Some(route),
+                    false,
+                    false,
+                    coalesced,
+                    rcode,
+                    &[],
+                    Some(error),
+                );
                 Err(e)
             }
         }
+    }
+
+    /// Join the client queries for `request`'s cache key being asked upstream: lead
+    /// them when there are none, else follow. Only with the cache on.
+    fn join_in_flight(&self, request: &Message) -> Joined<'_> {
+        let Some(key) = DnsCache::make_key(request).filter(|_| self.cache.is_enabled()) else {
+            return Joined::Alone;
+        };
+        let mut in_flight = lock(&self.in_flight);
+        if let Some(outcome) = in_flight.get(&key) {
+            return Joined::Follow(outcome.clone());
+        }
+        let (outcome, receiver) = watch::channel(None);
+        in_flight.insert(key.clone(), receiver);
+        Joined::Lead(Leading {
+            in_flight: &self.in_flight,
+            key,
+            outcome,
+        })
     }
 
     /// Ask the upstreams again about a query a stale answer was given for, and cache the
@@ -553,7 +727,7 @@ impl Router {
             &answers,
         );
         Forwarded::Answered {
-            route: route_record,
+            by: AnsweredBy::Upstream(route_record),
             response,
             answers,
         }
@@ -598,9 +772,20 @@ impl Origin {
 }
 
 /// How forwarding a query to the upstreams ended.
+/// Where a forwarded query's answer came from
+#[derive(Clone)]
+enum AnsweredBy {
+    Upstream(RouteRecord),
+    /// The cache, found by a leading query that looked again; a stale answer when
+    /// `stale`, as in a cache hit
+    Cache {
+        stale: bool,
+    },
+}
+
 enum Forwarded {
     Answered {
-        route: RouteRecord,
+        by: AnsweredBy,
         response: Message,
         /// The response's addresses as logged, `ip(CC)`
         answers: Vec<String>,
@@ -609,6 +794,28 @@ enum Forwarded {
     RateLimited(RouteRecord),
     /// The upstream could not be reached or did not answer
     Failed(RouteRecord, anyhow::Error),
+}
+
+impl Forwarded {
+    /// A copy to hand a follower. An error cannot be cloned, so a failure is copied as its
+    /// message.
+    fn share(&self) -> Forwarded {
+        match self {
+            Forwarded::Answered {
+                by,
+                response,
+                answers,
+            } => Forwarded::Answered {
+                by: by.clone(),
+                response: response.clone(),
+                answers: answers.clone(),
+            },
+            Forwarded::RateLimited(route) => Forwarded::RateLimited(route.clone()),
+            Forwarded::Failed(route, e) => {
+                Forwarded::Failed(route.clone(), anyhow::Error::msg(format!("{e:#}")))
+            }
+        }
+    }
 }
 
 /// How a query was routed: `chosen` is the route its rule picked, `taken` the one along
@@ -697,9 +904,10 @@ mod tests {
     use super::*;
     use crate::edns::extract_edns_client_subnet;
     use async_trait::async_trait;
-    use hickory_proto::op::Query;
+    use hickory_proto::op::{Edns, Query};
     use hickory_proto::rr::Name;
-    use std::sync::Mutex;
+    use hickory_proto::rr::rdata::opt::EdnsOption;
+    use std::time::Duration;
 
     /// Records each query it receives as (client label, message) and echoes it back.
     struct FakeUpstream {
@@ -841,6 +1049,36 @@ upstream = "check"
             send(&routes, &seen, "unmatched.test.").await,
             ("up@p1".to_string(), None, None)
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_route_without_ecs_passes_the_client_subnet_but_not_its_cookie() {
+        let (routes, _, seen) = compile(CONFIG);
+        let mut message = Message::new();
+        message.add_query(Query::query(
+            Name::from_ascii("unmatched.test.").unwrap(),
+            RecordType::A,
+        ));
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Subnet("192.0.2.0/24".parse().unwrap()));
+        edns.options_mut().insert(EdnsOption::Unknown(
+            u16::from(EdnsCode::Cookie),
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        ));
+        message.set_edns(edns);
+
+        routes
+            .select("unmatched.test.")
+            .0
+            .query(message)
+            .await
+            .unwrap();
+        let (_, sent) = seen.lock().unwrap().pop().unwrap();
+        let options = sent.extensions().as_ref().unwrap().options();
+        assert!(options.get(EdnsCode::Cookie).is_none());
+        let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
+        assert_eq!(ecs.as_deref(), Some("192.0.2.0"));
     }
 
     #[test]
@@ -1042,6 +1280,304 @@ upstream = "b"
             (label.as_str(), ecs.as_deref()),
             ("check@p2", Some("198.51.100.2"))
         );
+    }
+
+    /// Holds every query at a gate until the test opens it, then answers with one A record
+    /// or fails. Counts the queries it received.
+    struct GatedUpstream {
+        calls: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Semaphore,
+        fail: bool,
+    }
+
+    impl GatedUpstream {
+        fn new(fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Default::default(),
+                gate: tokio::sync::Semaphore::new(0),
+                fail,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl UpstreamClient for GatedUpstream {
+        async fn query(&self, message: Message) -> Result<Message> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.acquire().await?.forget();
+            if self.fail {
+                let timed_out = std::io::ErrorKind::TimedOut;
+                return Err(std::io::Error::new(timed_out, "upstream timed out").into());
+            }
+            let mut response = message.clone();
+            response.set_message_type(hickory_proto::op::MessageType::Response);
+            let name = message.queries()[0].name().clone();
+            response.add_answer(hickory_proto::rr::Record::from_rdata(
+                name,
+                300,
+                hickory_proto::rr::RData::A("93.184.215.14".parse().unwrap()),
+            ));
+            Ok(response)
+        }
+
+        fn name(&self) -> &str {
+            "gated"
+        }
+    }
+
+    /// A router over `upstream` for every route, with `cache_enabled` and the upstream's
+    /// `max_qps` when given, whose query records arrive on the returned receiver.
+    fn gated_router(
+        upstream: &Arc<GatedUpstream>,
+        cache_enabled: bool,
+        max_qps: Option<u32>,
+    ) -> (Arc<Router>, std::sync::mpsc::Receiver<QueryRecord>) {
+        let config = Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[cache]
+enabled = {cache_enabled}
+
+[upstreams.up]
+type = "doh"
+url = "https://upstream.invalid/dns-query"
+{max_qps}
+
+[[rules]]
+domain_suffix = ["rule.test"]
+upstream = "up"
+
+[default]
+upstream = "up"
+"#,
+            max_qps = max_qps.map_or(String::new(), |n| format!("max_qps = {n}"))
+        ))
+        .unwrap();
+        let mut connect = |_: String, _: &UpstreamConfig, _: Option<&ProxyConfig>| {
+            Ok(upstream.clone() as Arc<dyn UpstreamClient>)
+        };
+        let lists = vec![DomainList::new(); config.rules.len()];
+        let routes = Routes::compile(&config, lists, &mut connect).unwrap();
+        let (query_log, records) = QueryLog::channel();
+        let router = Router {
+            routes,
+            geoip: Arc::new(GeoIpLookup::empty()),
+            cache: DnsCache::new(config.cache.clone()),
+            query_log: Some(query_log),
+            in_flight: InFlight::default(),
+        };
+        (Arc::new(router), records)
+    }
+
+    fn request(id: u16, name: &str) -> Message {
+        let mut request = Message::new();
+        request.set_id(id).set_recursion_desired(true);
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        request
+    }
+
+    type Resolving = tokio::task::JoinHandle<Result<Message>>;
+
+    /// Start resolving `name` from `count` clients at once, with IDs 1..=count.
+    fn resolve_many(router: &Arc<Router>, name: &str, count: u16) -> Vec<Resolving> {
+        (1..=count)
+            .map(|id| {
+                let (router, request) = (router.clone(), request(id, name));
+                tokio::spawn(async move { router.resolve(&request, [10, 0, 0, 1].into()).await })
+            })
+            .collect()
+    }
+
+    /// Let the spawned resolves run until `done` holds (or give up after a while).
+    async fn run_until(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn finish(resolving: Vec<Resolving>) -> Vec<Result<Message>> {
+        let mut results = Vec::new();
+        for handle in resolving {
+            results.push(handle.await.unwrap());
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn test_identical_queries_that_miss_the_cache_share_one_upstream_query() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, true, None);
+
+        let resolving = resolve_many(&router, "Example.test.", 10);
+        run_until(|| router.cache_stats().misses == 10).await;
+        upstream.gate.add_permits(10);
+        let replies: Vec<Message> = finish(resolving)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        assert_eq!(upstream.calls(), 1);
+        let ids: Vec<u16> = replies.iter().map(Message::id).collect();
+        assert_eq!(ids, (1..=10).collect::<Vec<u16>>());
+        for reply in &replies {
+            assert_eq!(reply.response_code(), ResponseCode::NoError);
+            assert_eq!(reply.answers().len(), 1);
+            assert_eq!(reply.queries()[0].name().to_string(), "Example.test.");
+        }
+
+        let records: Vec<QueryRecord> = records.try_iter().collect();
+        assert_eq!(records.len(), 10);
+        assert_eq!(records.iter().filter(|r| r.coalesced).count(), 9);
+        for r in &records {
+            let route = r.route.as_ref().unwrap();
+            assert_eq!((route.upstream.as_str(), route.rule_index), ("up", None));
+            assert_eq!(r.answers, "93.184.215.14(??)");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_followers_share_the_leading_querys_failure() {
+        let upstream = GatedUpstream::new(true);
+        let (router, records) = gated_router(&upstream, true, None);
+
+        let resolving = resolve_many(&router, "fail.rule.test.", 3);
+        run_until(|| router.cache_stats().misses == 3).await;
+        upstream.gate.add_permits(3);
+        let results = finish(resolving).await;
+
+        assert_eq!(upstream.calls(), 1);
+        for result in &results {
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(format!("{error:#}"), "upstream timed out");
+        }
+        let records: Vec<QueryRecord> = records.try_iter().collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records.iter().filter(|r| r.coalesced).count(), 2);
+        for r in &records {
+            assert_eq!(r.rcode, "ServFail");
+            assert_eq!(r.error.as_deref(), Some("upstream timed out"));
+            assert_eq!(r.route.as_ref().unwrap().rule_index, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_leading_query_keeps_its_upstream_error() {
+        let upstream = GatedUpstream::new(true);
+        let (router, _records) = gated_router(&upstream, true, None);
+
+        let resolving = resolve_many(&router, "fail.rule.test.", 1);
+        upstream.gate.add_permits(1);
+        let error = finish(resolving).await.remove(0).unwrap_err();
+
+        let io_error = error.downcast_ref::<std::io::Error>();
+        assert_eq!(
+            io_error.map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_only_the_leading_query_takes_from_the_rate_limit() {
+        let upstream = GatedUpstream::new(false);
+        let (router, _records) = gated_router(&upstream, true, Some(1));
+
+        let resolving = resolve_many(&router, "limited.test.", 5);
+        run_until(|| router.cache_stats().misses == 5).await;
+        upstream.gate.add_permits(5);
+
+        for result in finish(resolving).await {
+            assert_eq!(result.unwrap().response_code(), ResponseCode::NoError);
+        }
+        assert_eq!(upstream.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_without_the_cache_identical_queries_are_each_asked() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, false, None);
+
+        let resolving = resolve_many(&router, "example.test.", 5);
+        run_until(|| upstream.calls() == 5).await;
+        upstream.gate.add_permits(5);
+
+        for result in finish(resolving).await {
+            assert_eq!(result.unwrap().response_code(), ResponseCode::NoError);
+        }
+        assert_eq!(upstream.calls(), 5);
+        assert!(records.try_iter().all(|r| !r.coalesced));
+    }
+
+    #[tokio::test]
+    async fn test_a_query_asking_for_dnssec_records_does_not_follow_one_that_did_not() {
+        let upstream = GatedUpstream::new(false);
+        let (router, _records) = gated_router(&upstream, true, None);
+
+        let plain = resolve_many(&router, "example.test.", 1).remove(0);
+        run_until(|| upstream.calls() == 1).await;
+        let mut dnssec_ok = request(2, "example.test.");
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        dnssec_ok.set_edns(edns);
+        let signed = {
+            let router = router.clone();
+            tokio::spawn(async move { router.resolve(&dnssec_ok, [10, 0, 0, 1].into()).await })
+        };
+        run_until(|| upstream.calls() == 2).await;
+        upstream.gate.add_permits(2);
+
+        for result in finish(vec![plain, signed]).await {
+            assert!(result.is_ok());
+        }
+        assert_eq!(upstream.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_followers_of_a_dropped_leading_query_fail_instead_of_waiting() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, true, None);
+
+        let leader = resolve_many(&router, "example.test.", 1).remove(0);
+        run_until(|| upstream.calls() == 1).await;
+        let followers = resolve_many(&router, "example.test.", 3);
+        run_until(|| router.cache_stats().misses == 4).await;
+        leader.abort();
+
+        let results = tokio::time::timeout(Duration::from_secs(5), finish(followers))
+            .await
+            .expect("followers must not hang");
+        for result in results {
+            assert!(result.is_err());
+        }
+        let records: Vec<QueryRecord> = records.try_iter().collect();
+        assert_eq!(records.len(), 3);
+        for r in &records {
+            assert!(r.coalesced);
+            assert!(r.route.is_none());
+            assert!(!r.cached);
+            assert_eq!(r.rcode, "ServFail");
+            assert_eq!(
+                r.error.as_deref(),
+                Some("the leading query ended without an answer")
+            );
+        }
+        // The next query leads again instead of following the dropped one
+        let next = resolve_many(&router, "example.test.", 1);
+        upstream.gate.add_permits(1);
+        assert!(finish(next).await[0].is_ok());
+        assert_eq!(upstream.calls(), 2);
     }
 
     #[test]

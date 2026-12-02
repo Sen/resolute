@@ -27,6 +27,7 @@ WEB=1 BROKEN=1 $V launch  # also add a last rule sending broken.test to an unrea
 GEOCHECK=1 $V launch # add [default.geoip_check]: default answers with no CN address are asked again of cloudflare
 STALL=1 $V launch    # add a last rule sending stalled.test to a DoT upstream that never replies
 RATELIMIT=1 $V launch # cloudflare: max_qps = 2, fallback google; google: max_qps = 2 (see features/upstreams.md)
+NOCACHE=1 $V launch  # [cache] enabled = false (see features/cache.md, request coalescing)
 ```
 
 What it does:
@@ -75,6 +76,7 @@ The handle to assert on is the router's log line for each query:
 <name> <TYPE> [default] -> <upstream> via direct [ECS:none] => ...
 <name> <TYPE> [rule#N ...] -> <fallback> via <proxy|direct> (overflow from <upstream>) [ECS:...] => ...
 <name> <TYPE> [CACHE] => ...
+<name> <TYPE> [COALESCED] => ...
 ```
 
 `match_type` is one of `domain`, `domain_suffix`, `domain_keyword`, `domain_regexp`. It names the kind of entry that matched, whether it came from the rule itself or from one of its domain lists. `<value>` is the entry normalized: lowercase, with no leading or trailing dot (`.cn` logs as `cn`). When there are no A/AAAA answers, the part after `=>` is the response code, for example `NoError`.
