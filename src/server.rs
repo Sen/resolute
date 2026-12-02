@@ -1,8 +1,9 @@
 //! UDP/TCP DNS server implementation.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hickory_proto::op::{Header, Message, ResponseCode};
 use hickory_proto::serialize::binary::BinDecodable;
+use socket2::{Domain, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,32 +34,30 @@ impl DnsServer {
         }
     }
 
-    /// Start the DNS server (both UDP and TCP on all addresses)
+    /// Start the DNS server (both UDP and TCP on all addresses). Every socket is bound
+    /// before any is served, so a port that is already taken stops startup instead of
+    /// leaving the other listeners running alone.
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let mut handles = Vec::new();
-
-        // Start UDP and TCP listeners for each address
-        for addr in &self.listen_addrs {
+        for (addr, udp, tcp) in bind_all(&self.listen_addrs)? {
             let server = self.clone();
-            let addr = *addr;
-            handles.push(tokio::spawn(async move { server.run_udp(addr).await }));
+            handles.push(tokio::spawn(async move { server.run_udp(addr, udp).await }));
 
             let server = self.clone();
-            handles.push(tokio::spawn(async move { server.run_tcp(addr).await }));
+            handles.push(tokio::spawn(async move { server.run_tcp(addr, tcp).await }));
         }
 
-        // Wait for any listener to finish (which would be an error)
+        // The listeners serve until the process exits
         for handle in handles {
-            handle.await??;
+            handle.await?;
         }
 
         Ok(())
     }
 
-    /// Run UDP DNS server on a specific address
-    async fn run_udp(self: Arc<Self>, addr: SocketAddr) -> Result<()> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
-        info!("UDP DNS server listening on {}", addr);
+    /// Serve UDP DNS queries on `socket`, bound to `addr`
+    async fn run_udp(self: Arc<Self>, addr: SocketAddr, socket: UdpSocket) {
+        let socket = Arc::new(socket);
 
         let mut buf = vec![0u8; 4096];
         loop {
@@ -90,11 +89,8 @@ impl DnsServer {
         }
     }
 
-    /// Run TCP DNS server on a specific address
-    async fn run_tcp(self: Arc<Self>, addr: SocketAddr) -> Result<()> {
-        let listener = TcpListener::bind(addr).await?;
-        info!("TCP DNS server listening on {}", addr);
-
+    /// Serve TCP DNS connections on `listener`, bound to `addr`
+    async fn run_tcp(self: Arc<Self>, addr: SocketAddr, listener: TcpListener) {
         let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
         loop {
             match listener.accept().await {
@@ -121,6 +117,50 @@ impl DnsServer {
             }
         }
     }
+}
+
+/// Bind the UDP socket and TCP listener of every listen address.
+fn bind_all(addrs: &[SocketAddr]) -> Result<Vec<(SocketAddr, UdpSocket, TcpListener)>> {
+    let mut sockets = Vec::new();
+    for &addr in addrs {
+        let udp = bind_udp(addr)
+            .with_context(|| format!("Failed to listen for DNS over UDP on {}", addr))?;
+        info!("UDP DNS server listening on {}", addr);
+        let tcp = bind_tcp(addr)
+            .with_context(|| format!("Failed to listen for DNS over TCP on {}", addr))?;
+        info!("TCP DNS server listening on {}", addr);
+        sockets.push((addr, udp, tcp));
+    }
+    Ok(sockets)
+}
+
+/// A non-blocking socket for `addr`. An IPv6 socket takes IPv6 only, as on Windows: by
+/// default Linux and macOS let `[::]` take IPv4 too, so it would clash with `0.0.0.0`
+/// on the same port.
+fn new_socket(addr: SocketAddr, kind: Type) -> std::io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), kind, None)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let socket = new_socket(addr, Type::DGRAM)?;
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Like tokio's `TcpListener::bind`: address reuse on Unix, so a restart can bind while
+/// old connections linger, and a backlog of 1024.
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = new_socket(addr, Type::STREAM)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
 }
 
 /// Handle a single UDP DNS query
@@ -446,6 +486,33 @@ mod tests {
         client.write_all(&[0, 3, 1]).await.unwrap();
         let query = read_tcp_query(&mut server, SRC.parse().unwrap(), IDLE).await;
         assert_eq!(query.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_binding_fails_when_the_tcp_port_is_taken() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap();
+        let error = bind_all(&[addr]).expect_err("bind should fail");
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to listen for DNS over TCP on {}", addr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ipv6_and_ipv4_wildcards_bind_the_same_port() {
+        // A free port for both protocols, released before bind_all takes it
+        let port = {
+            let tcp = std::net::TcpListener::bind("[::]:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            std::net::UdpSocket::bind(("::", port)).unwrap();
+            port
+        };
+        let addrs = [
+            SocketAddr::from(([0u16; 8], port)),
+            SocketAddr::from(([0u8; 4], port)),
+        ];
+        bind_all(&addrs).unwrap();
     }
 
     #[tokio::test]

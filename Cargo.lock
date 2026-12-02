@@ -1546,6 +1546,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "serde",
+ "socket2 0.6.1",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
