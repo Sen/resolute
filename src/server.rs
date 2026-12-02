@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Header, Message, ResponseCode};
+use hickory_proto::rr::rdata::opt::OPT;
 use hickory_proto::serialize::binary::BinDecodable;
 use socket2::{Domain, Socket, Type};
 use std::net::SocketAddr;
@@ -278,7 +279,8 @@ impl Transport {
 /// Turn one DNS request packet into its reply packet for `transport`.
 /// A packet that does not parse gets FORMERR and a failed resolve gets SERVFAIL, so the
 /// client hears back instead of timing out. A reply larger than the client accepts over
-/// UDP is cut to its header and question with TC set, so the client retries over TCP.
+/// UDP is cut to its header, question, and an OPT without options, with TC set, so the
+/// client retries over TCP.
 /// Returns `None` only when there is nothing to reply to (no readable header) or the
 /// reply cannot be serialized.
 async fn answer(
@@ -316,7 +318,13 @@ async fn answer(
         bytes.len(),
         limit
     );
-    encode(&response.truncate())
+    // The OPT's options (padding, for one) could keep the cut reply over the limit, and
+    // the client asks again over TCP anyway, so they are dropped.
+    let mut truncated = response.truncate();
+    if let Some(edns) = truncated.extensions_mut() {
+        *edns.options_mut() = OPT::new(Vec::new());
+    }
+    encode(&truncated)
 }
 
 fn encode(message: &Message) -> Option<Vec<u8>> {
@@ -343,6 +351,7 @@ mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, Query};
     use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::rdata::opt::EdnsOption;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
     use std::str::FromStr;
 
@@ -452,6 +461,29 @@ mod tests {
         let bytes = large_reply(request_with_edns(Some(600)), Transport::Udp).await;
         assert!(bytes.len() <= 600, "{} bytes", bytes.len());
         assert!(Message::from_vec(&bytes).unwrap().truncated());
+    }
+
+    #[tokio::test]
+    async fn test_truncated_reply_drops_edns_options_that_would_exceed_the_limit() {
+        let bytes = answer(
+            &request_with_edns(Some(512)),
+            Transport::Udp,
+            async |request: &Message| {
+                let mut response = large_response(request);
+                let mut edns = hickory_proto::op::Edns::new();
+                // A 600-byte padding option, as a DoT/DoH upstream may add
+                edns.options_mut()
+                    .insert(EdnsOption::Unknown(12, vec![0; 600]));
+                response.set_edns(edns);
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(bytes.len() <= 512, "{} bytes", bytes.len());
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(response.truncated());
+        assert!(response.extensions().is_some());
     }
 
     #[tokio::test]
