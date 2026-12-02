@@ -24,6 +24,5 @@ Preconditions:
 
 ## Gotchas
 
-- **Known bug (as of 2026-12-02):** `DOT=1 $V launch` fails at startup. The process panics with `Could not automatically determine the process-level CryptoProvider from Rustls crate features`, and launch exits with `resolute exited during startup`. Cause: `reqwest` enables the rustls `ring` feature, while `rustls`/`tokio-rustls` default to `aws-lc-rs`. With both enabled, `rustls::ClientConfig::builder()` in `src/upstream/dot.rs` cannot pick one. Any user config with a DoT upstream crashes the same way. Report `upstream-dot-direct` as failed until it is fixed.
 - The repo's own `config.toml` (gitignored) points at the user's LAN proxies. Never launch it for verification.
 - An upstream that cannot be reached produces no DNS reply at all. See Gotchas in `serving.md`.

@@ -9,7 +9,7 @@ hickory-proto = "0.25"
 hickory-server = "0.25"
 hickory-resolver = "0.25"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
-rustls = "0.23"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 maxminddb = "0.27.1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
@@ -22,7 +22,7 @@ thiserror = "2"
 base64 = "0.22"
 bytes = "1"
 async-trait = "0.1"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
 dirs = "6"
 flate2 = "1"

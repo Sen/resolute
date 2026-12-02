@@ -20,6 +20,7 @@ V=.agents/skills/verify/scripts/verify.sh
 ```bash
 $V launch            # base config: 4 DoH rules, no DoT
 DOT=1 $V launch      # also add a DoT upstream as rule #5 (see features/upstreams.md)
+ECS_LOCAL=1 LOCAL_IP=120.76.1.1 $V launch  # google upstream uses "local" ECS (see features/edns-client-subnet.md)
 ```
 
 What it does:

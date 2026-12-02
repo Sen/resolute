@@ -321,7 +321,7 @@ impl UpstreamConfig {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum EdnsClientIp {
-    /// Use local machine's IP
+    /// Use the public (egress) IP of the direct connection, from [default] local_ip
     Local,
     /// Don't send EDNS Client Subnet
     #[default]
@@ -413,7 +413,7 @@ pub struct DefaultConfig {
     /// Default EDNS client IP mode
     #[serde(default)]
     pub edns_client_ip: EdnsClientIp,
-    /// Local IP to use for EDNS (auto-detected if not specified)
+    /// Public (egress) IP of the direct connection, sent by the "local" EDNS mode (required when that mode is used)
     pub local_ip: Option<IpAddr>,
 }
 
@@ -518,6 +518,34 @@ impl Config {
             }
         }
 
+        // "local" ECS mode sends [default] local_ip, so it must be set
+        if self.default.local_ip.is_none() {
+            let uses_local = self
+                .upstreams
+                .iter()
+                .filter(|(_, upstream)| *upstream.edns_client_ip() == EdnsClientIp::Local)
+                .map(|(name, _)| format!("upstream '{}'", name))
+                .chain(
+                    self.rules
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, rule)| rule.edns_client_ip == Some(EdnsClientIp::Local))
+                        .map(|(idx, _)| format!("rule #{}", idx + 1)),
+                )
+                .chain(
+                    (self.default.edns_client_ip == EdnsClientIp::Local)
+                        .then(|| "[default]".to_string()),
+                )
+                .next();
+            if let Some(location) = uses_local {
+                anyhow::bail!(
+                    "{} uses edns_client_ip = \"local\" but [default] local_ip is not set; \
+                     set it to your public (egress) IP",
+                    location
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -598,6 +626,7 @@ edns_client_ip = "proxy"
 upstream = "cloudflare"
 proxy = "us"
 edns_client_ip = "proxy"
+local_ip = "203.0.113.10"
 "#;
 
         let config = Config::parse(toml).unwrap();
@@ -702,5 +731,63 @@ upstream = "cloudflare"
         let config = Config::parse(toml).unwrap();
         assert_eq!(config.default.upstream, "cloudflare");
         assert_eq!(config.default.proxy, None);
+    }
+
+    fn parse_with_edns(
+        upstream_edns: &str,
+        rule_edns: &str,
+        default_extra: &str,
+    ) -> Result<Config> {
+        Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:53"
+
+[geoip]
+path = "/path/to/db.mmdb"
+
+[upstreams.alidns]
+type = "doh"
+url = "https://dns.alidns.com/dns-query"
+{upstream_edns}
+
+[[rules]]
+domain_suffix = [".cn"]
+upstream = "alidns"
+{rule_edns}
+
+[default]
+upstream = "alidns"
+{default_extra}
+"#
+        ))
+    }
+
+    #[test]
+    fn local_edns_requires_local_ip() {
+        let cases = [
+            (r#"edns_client_ip = "local""#, "", "", "upstream 'alidns'"),
+            ("", r#"edns_client_ip = "local""#, "", "rule #1"),
+            ("", "", r#"edns_client_ip = "local""#, "[default]"),
+        ];
+        for (upstream_edns, rule_edns, default_extra, location) in cases {
+            let err = parse_with_edns(upstream_edns, rule_edns, default_extra)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(location), "{err}");
+            assert!(err.contains("local_ip"), "{err}");
+        }
+    }
+
+    #[test]
+    fn local_edns_uses_local_ip() {
+        let config = parse_with_edns(
+            r#"edns_client_ip = "local""#,
+            "",
+            "local_ip = \"203.0.113.10\"",
+        )
+        .unwrap();
+        let subnet = config.resolve_edns_subnet(&EdnsClientIp::Local, None);
+        assert_eq!(subnet.map(|s| s.ip), Some("203.0.113.10".parse().unwrap()));
     }
 }

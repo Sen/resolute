@@ -85,8 +85,10 @@ edns_client_ip = "proxy"
 [upstreams.alidns]
 type = "doh"
 url = "https://223.5.5.5/dns-query"
-edns_client_ip = "local"
+edns_client_ip = "local"  # needs [default] local_ip
 ```
+
+`edns_client_ip` is `"none"` (default), `"local"`, `"proxy"`, or a literal IP or CIDR. `"local"` sends `[default] local_ip`, your public (egress) IP. It is not auto-detected, and startup fails if `"local"` is used without it. `"proxy"` sends the proxy's `outbound_ip`.
 
 ### Proxy Configuration
 

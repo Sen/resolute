@@ -2,7 +2,9 @@
 # Drive a private Resolute instance for verification.
 #
 #   verify.sh launch          build, write an isolated config, start, wait until a real query answers
-#                             (DOT=1 adds a DoT upstream as rule #5; PORT=N picks the first port to try)
+#                             (DOT=1 adds a DoT upstream as rule #5; PORT=N picks the first port to try;
+#                              ECS_LOCAL=1 switches the google upstream to edns_client_ip = "local";
+#                              LOCAL_IP=IP sets [default] local_ip)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh log             print the current run's server log
@@ -49,6 +51,10 @@ cmd_launch() {
   [[ -f "$mmdb" ]] || die "GeoIP database not found at $mmdb. Set RESOLUTE_VERIFY_MMDB to a Country.mmdb file, or run resolute once with a geoip.url config to populate the cache."
 
   local port="${PORT:-15353}"
+  local google_ecs="120.76.0.0/14"
+  [[ "${ECS_LOCAL:-0}" == 1 ]] && google_ecs="local"
+  local local_ip_line=""
+  [[ -n "${LOCAL_IP:-}" ]] && local_ip_line="local_ip = \"$LOCAL_IP\""
   while port_busy "$port"; do port=$((port + 1)); done
 
   (cd "$REPO" && cargo build -q)
@@ -87,7 +93,7 @@ url = "https://1.1.1.1/dns-query"
 [upstreams.google]
 type = "doh"
 url = "https://8.8.8.8/dns-query"
-edns_client_ip = "120.76.0.0/14"
+edns_client_ip = "$google_ecs"
 
 [[rules]]
 domain = ["example.com"]
@@ -107,6 +113,7 @@ upstream = "cloudflare"
 
 [default]
 upstream = "alidns"
+$local_ip_line
 EOF
 
   if [[ "${DOT:-0}" == 1 ]]; then

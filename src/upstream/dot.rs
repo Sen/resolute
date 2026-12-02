@@ -183,6 +183,18 @@ mod tests {
         message
     }
 
+    #[test]
+    fn new_client_builds_tls_config() {
+        assert!(
+            DotClient::new(
+                "quad9".to_string(),
+                "9.9.9.9:853".to_string(),
+                "dns.quad9.net".to_string(),
+            )
+            .is_ok()
+        );
+    }
+
     #[tokio::test]
     #[ignore] // Requires network access
     async fn test_dot_quad9() {

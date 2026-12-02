@@ -206,5 +206,9 @@ upstream = "alidns"
 # Default EDNS client IP mode: "none", "local", "proxy", or IP address
 edns_client_ip = "local"
 
-# Your local IP for EDNS (optional, auto-detected if not set)
-# local_ip = "192.168.1.100"
+# Public (egress) IP of your direct connection, sent as EDNS Client Subnet by
+# edns_client_ip = "local". Required when any upstream, rule, or [default]
+# uses "local"; startup fails without it. It is not auto-detected, and a LAN
+# address such as 192.168.x.x does not help CDNs. Find yours with:
+#   dig +short TXT o-o.myaddr.l.google.com @ns1.google.com
+# local_ip = "203.0.113.10"
