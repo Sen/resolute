@@ -156,6 +156,15 @@ pub struct CacheConfig {
     /// TTL for negative responses (NXDOMAIN, etc.) in seconds (default: 300)
     #[serde(default = "default_cache_negative_ttl")]
     pub negative_ttl: u32,
+    /// Answer from expired entries and refresh them in the background (default: false)
+    #[serde(default)]
+    pub optimistic: bool,
+    /// TTL written into every record of a stale answer, in seconds (default: 30)
+    #[serde(default = "default_cache_optimistic_answer_ttl")]
+    pub optimistic_answer_ttl: u32,
+    /// How long after expiry an entry may still answer, in seconds (default: 43200 = 12 hours)
+    #[serde(default = "default_cache_optimistic_max_age")]
+    pub optimistic_max_age: u32,
 }
 
 fn default_cache_enabled() -> bool {
@@ -178,6 +187,14 @@ fn default_cache_negative_ttl() -> u32 {
     300
 }
 
+fn default_cache_optimistic_answer_ttl() -> u32 {
+    30
+}
+
+fn default_cache_optimistic_max_age() -> u32 {
+    43200
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
@@ -186,6 +203,9 @@ impl Default for CacheConfig {
             min_ttl: default_cache_min_ttl(),
             max_ttl: default_cache_max_ttl(),
             negative_ttl: default_cache_negative_ttl(),
+            optimistic: false,
+            optimistic_answer_ttl: default_cache_optimistic_answer_ttl(),
+            optimistic_max_age: default_cache_optimistic_max_age(),
         }
     }
 }

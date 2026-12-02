@@ -128,7 +128,7 @@ async fn handle_udp_query(
     socket: &UdpSocket,
     src: SocketAddr,
     data: &[u8],
-    router: &Router,
+    router: &Arc<Router>,
 ) -> Result<()> {
     debug!("Received UDP query from {} ({} bytes)", src, data.len());
 
@@ -153,7 +153,7 @@ async fn handle_udp_query(
 async fn handle_tcp_connection(
     mut stream: TcpStream,
     src: SocketAddr,
-    router: &Router,
+    router: &Arc<Router>,
 ) -> Result<()> {
     debug!("TCP connection from {}", src);
 

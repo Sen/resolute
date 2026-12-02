@@ -47,6 +47,13 @@ max_ttl = 86400
 # TTL for negative responses (NXDOMAIN, or NOERROR with no answers) in seconds (default: 300).
 # Other errors such as SERVFAIL are never cached.
 negative_ttl = 300
+# Optimistic cache: answer from an expired entry right away and refresh it in the
+# background, so clients skip the wait for a slow (proxied) upstream (default: false)
+optimistic = false
+# TTL written into every record of such a stale answer, in seconds (default: 30)
+optimistic_answer_ttl = 30
+# How long after expiry an entry may still answer, in seconds (default: 43200 = 12 hours)
+optimistic_max_age = 43200
 
 # ============================================================================
 # Web Dashboard and Query Log

@@ -34,6 +34,8 @@ pub struct QueryRecord {
     pub query_type: String,
     /// How the query was routed; `None` when the cache answered it
     pub route: Option<RouteRecord>,
+    /// The cache answered with a stale answer from an expired entry
+    pub stale: bool,
     /// Response code, as in the routing log line (`NoError`, `NXDomain`, `ServFail`)
     pub rcode: String,
     /// Answer IPs with their countries, `1.2.3.4(US), ...`; empty when there are none
@@ -194,13 +196,16 @@ fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             error TEXT,
             duration_ms INTEGER NOT NULL,
             overflow_from TEXT,
-            rate_limited INTEGER NOT NULL DEFAULT 0
+            rate_limited INTEGER NOT NULL DEFAULT 0,
+            stale INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);",
     )?;
     // A log created before rate limits lacks their columns
     add_missing_column(&tx, "overflow_from", "TEXT")?;
     add_missing_column(&tx, "rate_limited", "INTEGER NOT NULL DEFAULT 0")?;
+    // ...and one created before the optimistic cache lacks this one
+    add_missing_column(&tx, "stale", "INTEGER NOT NULL DEFAULT 0")?;
     tx.commit()
 }
 
@@ -225,8 +230,8 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
         let mut stmt = tx.prepare_cached(
             "INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index, matched,
                 upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
-                rate_limited)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                rate_limited, stale)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for r in records {
             let route = r.route.as_ref();
@@ -247,6 +252,7 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
                 r.duration_ms,
                 route.and_then(|x| x.overflow_from.as_deref()),
                 route.is_some_and(|x| x.rate_limited),
+                r.stale,
             ])?;
         }
     }
@@ -318,6 +324,8 @@ pub struct HourCount {
 pub struct Dashboard {
     pub total: i64,
     pub cached: i64,
+    /// Cache hits that were stale answers
+    pub stale: i64,
     pub failed: i64,
     /// Average duration of queries that went to an upstream
     pub avg_upstream_ms: Option<f64>,
@@ -334,12 +342,21 @@ const TOP_N: u32 = 10;
 const FAILED: &str = "ServFail";
 
 pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
-    let (total, cached, failed, avg_upstream_ms) = conn.query_row(
-        "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(rcode = ?2), 0),
+    let (total, cached, stale, failed, avg_upstream_ms) = conn.query_row(
+        "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(stale), 0),
+            coalesce(sum(rcode = ?2), 0),
             avg(CASE WHEN cached = 0 AND rate_limited = 0 THEN duration_ms END)
          FROM queries WHERE time_ms >= ?1",
         params![since_ms, FAILED],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
 
     let hourly = collect(
@@ -416,6 +433,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     Ok(Dashboard {
         total,
         cached,
+        stale,
         failed,
         avg_upstream_ms,
         hourly,
@@ -465,7 +483,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
     let sql = format!(
         "SELECT id, time_ms, client, name, query_type, cached, rule_index, matched,
             upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
-            rate_limited
+            rate_limited, stale
          FROM queries
          WHERE id < ?1 AND {status}
            AND (?2 = '' OR instr(name, ?2) > 0 OR instr(client, ?2) > 0)
@@ -513,6 +531,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     name: row.get(3)?,
                     query_type: row.get(4)?,
                     route,
+                    stale: row.get(17)?,
                     rcode: row.get(11)?,
                     answers: row.get(12)?,
                     error: row.get(13)?,
@@ -553,6 +572,7 @@ pub(crate) mod tests {
                 overflow_from: None,
                 rate_limited: false,
             }),
+            stale: false,
             rcode: "NoError".to_string(),
             answers: "1.2.3.4(CN)".to_string(),
             error: None,
@@ -564,6 +584,13 @@ pub(crate) mod tests {
         r.route = None;
         r.duration_ms = 0;
         r
+    }
+
+    fn stale(r: QueryRecord) -> QueryRecord {
+        QueryRecord {
+            stale: true,
+            ..cached(r)
+        }
     }
 
     fn overflowed(mut r: QueryRecord) -> QueryRecord {
@@ -621,6 +648,7 @@ pub(crate) mod tests {
             failed(record("c.cn", "192.168.1.6", 3_000)),
             overflowed(record("d.cn", "192.168.1.7", 4_000)),
             rate_limited(record("e.cn", "192.168.1.8", 5_000)),
+            stale(record("f.cn", "192.168.1.9", 6_000)),
         ];
         let conn = db(&records);
         let found: Vec<_> = search(
@@ -643,7 +671,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schema_adds_rate_limit_columns_to_a_log_created_before_them() {
+    fn schema_adds_rate_limit_and_stale_columns_to_a_log_created_before_them() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE queries (
@@ -657,17 +685,26 @@ pub(crate) mod tests {
         .unwrap();
         create_schema(&mut conn).unwrap();
         create_schema(&mut conn).unwrap();
-        let written = rate_limited(overflowed(record("a.cn", "192.168.1.5", 1)));
-        insert(&mut conn, std::slice::from_ref(&written)).unwrap();
-        assert_eq!(page(&conn, "", Status::All, None), ["a.cn"]);
+        let written = [
+            rate_limited(overflowed(record("a.cn", "192.168.1.5", 1))),
+            stale(record("b.cn", "192.168.1.5", 2)),
+        ];
+        insert(&mut conn, &written).unwrap();
+        assert_eq!(page(&conn, "", Status::All, None), ["b.cn", "a.cn"]);
         let columns: (Option<String>, bool) = conn
             .query_row(
-                "SELECT overflow_from, rate_limited FROM queries",
+                "SELECT overflow_from, rate_limited FROM queries WHERE name = 'a.cn'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(columns, (Some("alidns".to_string()), true));
+        let stale: bool = conn
+            .query_row("SELECT stale FROM queries WHERE name = 'b.cn'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(stale);
     }
 
     #[test]
@@ -848,6 +885,17 @@ pub(crate) mod tests {
                 count: 3
             }]
         );
+    }
+
+    #[test]
+    fn dashboard_counts_stale_answers_among_cache_hits() {
+        let conn = db(&[
+            record("a.cn", "10.0.0.1", 1),
+            cached(record("a.cn", "10.0.0.1", 2)),
+            stale(record("a.cn", "10.0.0.1", 3)),
+        ]);
+        let d = dashboard(&conn, 0).unwrap();
+        assert_eq!((d.total, d.cached, d.stale), (3, 2, 1));
     }
 
     #[test]

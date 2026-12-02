@@ -187,10 +187,11 @@ struct DashboardPage {
 
 impl DashboardPage {
     /// The number cards at the top: (label, value)
-    fn cards(&self) -> [(&'static str, String); 4] {
+    fn cards(&self) -> [(&'static str, String); 5] {
         [
             ("Queries", self.d.total.to_string()),
             ("Cache hit rate", self.percent(self.d.cached)),
+            ("Stale answer rate", self.percent(self.d.stale)),
             ("Failure rate", self.percent(self.d.failed)),
             ("Avg upstream time", self.avg_upstream()),
         ]
@@ -407,6 +408,8 @@ struct Row {
     name: String,
     query_type: String,
     route: Option<String>,
+    /// A cache hit that was a stale answer
+    stale: bool,
     upstream: Option<String>,
     ecs: Option<String>,
     result: String,
@@ -445,6 +448,7 @@ impl From<LogEntry> for Row {
             name: r.name,
             query_type: r.query_type,
             route,
+            stale: r.stale,
             upstream,
             ecs,
             result: if r.answers.is_empty() {

@@ -11,7 +11,9 @@
 #                              GEOCHECK=1 adds [default.geoip_check]: country CN, upstream cloudflare;
 #                              STALL=1 adds a last rule sending stalled.test to a DoT upstream that accepts
 #                              connections and never replies;
-#                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2)
+#                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2;
+#                              OPTIMISTIC=1 turns on the optimistic cache with short times: every entry is fresh
+#                              for 5s (max_ttl = negative_ttl = 5), stale answers carry TTL 7, max age 10s)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
@@ -67,6 +69,10 @@ cmd_launch() {
     cloudflare_limit=$'max_qps = 2\nfallback = "google"'
     google_limit="max_qps = 2"
   fi
+  local cache_extra=""
+  if [[ "${OPTIMISTIC:-0}" == 1 ]]; then
+    cache_extra=$'min_ttl = 1\nmax_ttl = 5\nnegative_ttl = 5\noptimistic = true\noptimistic_answer_ttl = 7\noptimistic_max_age = 10'
+  fi
   local local_ip_line=""
   [[ -n "${LOCAL_IP:-}" ]] && local_ip_line="local_ip = \"$LOCAL_IP\""
   while port_busy "$port"; do port=$((port + 1)); done
@@ -111,6 +117,7 @@ path = "$mmdb"
 
 [cache]
 enabled = true
+$cache_extra
 
 [upstreams.alidns]
 type = "doh"

@@ -13,7 +13,7 @@ A DNS proxy with DoH/DoT support, EDNS Client Subnet, and a GeoIP check on answe
 - **GeoIP Check** - Ask another upstream when a domain no rule covers resolves outside your country
 - **Domain Rules** - Support for v2fly/domain-list-community
 - **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding
-- **DNS Caching** - Reduce latency and upstream load
+- **DNS Caching** - Reduce latency and upstream load, optionally answering from expired entries while refreshing them
 - **Web Dashboard** - Query counts, cache hit and failure rates, top domains and clients, upstream times, and a searchable query log
 - **Cross-platform** - Linux, macOS, Windows
 
@@ -163,6 +163,23 @@ upstream = "cloudflare"
 - `upstream` uses its own `proxy` and `edns_client_ip`, not the ones in `[default]`. Its answer is final, and a failure there is answered with SERVFAIL.
 - A foreign domain costs two upstream round trips the first time. After that, the cache holds the second answer.
 - The log shows two lines for a checked query: the default answer, then `[default geoip:!CN] -> cloudflare ...` with the answer that was returned.
+
+### Optimistic Cache
+
+When a cache entry expires, the next query normally waits for the upstream, which can take a while through a proxy. With `optimistic = true`, Resolute answers that query right away from the expired entry and asks the upstream in the background.
+
+```toml
+[cache]
+optimistic = true
+optimistic_answer_ttl = 30   # TTL of every record in a stale answer (default 30)
+optimistic_max_age = 43200   # how long after expiry an entry may still answer (default 12 hours)
+```
+
+- A stale answer carries `optimistic_answer_ttl` on every record, so the client asks again soon and then gets the refreshed answer. It never carries the DNSSEC AD flag, because the records' signatures may have expired.
+- The background refresh is routed like any query: rules, the GeoIP check, rate limits, and fallback upstreams all apply. Only one refresh runs at a time for each name and type.
+- When the refresh fails (timeout, SERVFAIL, rate limit), the expired entry stays and the next query tries again. An answer that is not cached because its TTL is 0 (for example NXDOMAIN with `negative_ttl = 0`) removes the expired entry. An entry more than `optimistic_max_age` past its expiry no longer answers, and the query waits for the upstream as usual.
+- NXDOMAIN and empty answers are served stale too. SERVFAIL is never cached, so it is never served stale.
+- The log shows `[STALE]` for a stale answer and `[REFRESH] ...` for the refresh. The query log marks stale answers, and the dashboard shows their rate. A refresh is not a query record.
 
 ### Web Dashboard
 

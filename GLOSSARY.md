@@ -50,3 +50,15 @@ _Avoid_: backup upstream, secondary
 **Overflow**:
 Sending a query to a fallback upstream because the chosen upstream's rate limit is used up. When every upstream along the fallback chain is full, the query gets SERVFAIL.
 _Avoid_: failover, spillover
+
+**Optimistic cache**:
+Answering from a cache entry whose TTL has run out, for a limited time after it expired, instead of making the client wait for an upstream. Off unless configured.
+_Avoid_: prefetch (refreshing before expiry, which Resolute does not do), serve-stale
+
+**Stale answer**:
+A reply built from an expired cache entry under the optimistic cache. Every record in it carries a short fixed TTL so the client asks again soon.
+_Avoid_: old answer, expired hit
+
+**Background refresh**:
+The upstream query a stale answer starts so the next client gets a fresh answer. It is routed, GeoIP-checked, and rate-limited like any query, but nobody waits for it and it is not a query record. At most one runs per name and type; when it fails, the stale entry stays.
+_Avoid_: prefetch, revalidation

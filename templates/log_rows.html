@@ -12,6 +12,8 @@
     {% if let Some(route) = row.route %}
     <div>{{ route }}</div>
     <div class="text-xs text-slate-400">{% if let Some(upstream) = row.upstream %}{{ upstream }}{% endif %}{% if let Some(ecs) = row.ecs %} · ECS {{ ecs }}{% endif %}</div>
+    {% else if row.stale %}
+    <span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300" title="Answered from an expired cache entry while it was refreshed">Stale cache</span>
     {% else %}
     <span class="rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">Cache</span>
     {% endif %}

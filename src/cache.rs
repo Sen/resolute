@@ -2,12 +2,16 @@
 //!
 //! Caches DNS responses with TTL-based expiration. A cached response is replayed as a
 //! full reply to the new request, with its TTLs reduced by the time spent in the cache.
+//! With `optimistic` on, an expired entry is kept for `optimistic_max_age` more and
+//! answers as a stale answer while the router refreshes it in the background.
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Record, RecordType};
 use moka::Expiry;
 use moka::future::Cache;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
@@ -22,8 +26,10 @@ type CacheKey = (String, RecordType);
 struct CachedResponse {
     response: Message,
     stored_at: Instant,
-    /// How long this entry lives (seconds)
+    /// How long this entry is fresh (seconds)
     ttl_secs: u32,
+    /// How long the cache keeps this entry: `ttl_secs`, plus the optimistic max age
+    keep_secs: u64,
 }
 
 /// Custom expiry policy that uses per-entry TTL
@@ -36,7 +42,19 @@ impl Expiry<CacheKey, CachedResponse> for DnsExpiry {
         value: &CachedResponse,
         _current_time: Instant,
     ) -> Option<Duration> {
-        Some(Duration::from_secs(value.ttl_secs as u64))
+        Some(Duration::from_secs(value.keep_secs))
+    }
+
+    /// A store over an existing entry (such as a background refresh) starts its time
+    /// over; moka's default would keep the old entry's expiry.
+    fn expire_after_update(
+        &self,
+        _key: &CacheKey,
+        value: &CachedResponse,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(Duration::from_secs(value.keep_secs))
     }
 }
 
@@ -47,6 +65,33 @@ pub struct DnsCache {
     /// Cache statistics
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Keys with a background refresh running
+    refreshing: Arc<Mutex<HashSet<CacheKey>>>,
+}
+
+/// A reply the cache answered with.
+#[derive(Debug)]
+pub struct CacheHit {
+    pub reply: Message,
+    /// Built from an expired entry: the caller should start a background refresh
+    pub stale: bool,
+}
+
+/// Marks a background refresh of one key as running until it is dropped.
+pub struct RefreshGuard {
+    refreshing: Arc<Mutex<HashSet<CacheKey>>>,
+    key: CacheKey,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        lock(&self.refreshing).remove(&self.key);
+    }
+}
+
+/// A poisoned lock only means another thread panicked mid-update; the set stays usable.
+fn lock(set: &Mutex<HashSet<CacheKey>>) -> std::sync::MutexGuard<'_, HashSet<CacheKey>> {
+    set.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl DnsCache {
@@ -59,8 +104,12 @@ impl DnsCache {
             .build();
 
         debug!(
-            "DNS cache initialized: max_entries={}, min_ttl={}s, max_ttl={}s, negative_ttl={}s",
-            config.max_entries, config.min_ttl, config.max_ttl, config.negative_ttl
+            "DNS cache initialized: max_entries={}, min_ttl={}s, max_ttl={}s, negative_ttl={}s, optimistic={}",
+            config.max_entries,
+            config.min_ttl,
+            config.max_ttl,
+            config.negative_ttl,
+            config.optimistic
         );
 
         Self {
@@ -68,6 +117,7 @@ impl DnsCache {
             config,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            refreshing: Arc::default(),
         }
     }
 
@@ -82,6 +132,7 @@ impl DnsCache {
             config: CacheConfig::default(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            refreshing: Arc::default(),
         }
     }
 
@@ -91,28 +142,67 @@ impl DnsCache {
     }
 
     /// Look up a cached reply for `request`: the stored response with the request's ID,
-    /// question and RD flag, and every TTL reduced by its time in the cache.
-    pub async fn lookup(&self, request: &Message) -> Option<Message> {
+    /// question and RD flag, and every TTL reduced by its time in the cache. With
+    /// `optimistic` on, an entry expired less than `optimistic_max_age` ago answers as
+    /// a stale answer with every TTL set to `optimistic_answer_ttl`.
+    pub async fn lookup(&self, request: &Message) -> Option<CacheHit> {
+        self.lookup_at(request, Instant::now()).await
+    }
+
+    async fn lookup_at(&self, request: &Message, now: Instant) -> Option<CacheHit> {
         if !self.is_enabled() {
             return None;
         }
 
         let key = Self::make_key(request)?;
+        let hit = match self.cache.get(&key).await {
+            Some(cached) => self.hit(&cached, request, now),
+            None => None,
+        };
 
-        if let Some(cached) = self.cache.get(&key).await {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            trace!("Cache HIT: {} {:?}", key.0, key.1);
-            return Some(reply_from_cache(
-                &cached.response,
-                request,
-                cached.ttl_secs,
-                cached.stored_at.elapsed(),
-            ));
+        match &hit {
+            Some(hit) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                trace!("Cache HIT: {} {:?} stale={}", key.0, key.1, hit.stale);
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                trace!("Cache MISS: {} {:?}", key.0, key.1);
+            }
         }
+        hit
+    }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        trace!("Cache MISS: {} {:?}", key.0, key.1);
-        None
+    /// The reply `cached` gives `request` at `now`, or `None` when it may no longer answer.
+    fn hit(&self, cached: &CachedResponse, request: &Message, now: Instant) -> Option<CacheHit> {
+        let elapsed = now.saturating_duration_since(cached.stored_at);
+        let ttl = Duration::from_secs(cached.ttl_secs.into());
+        if elapsed < ttl {
+            return Some(CacheHit {
+                reply: reply_from_cache(&cached.response, request, cached.ttl_secs, elapsed),
+                stale: false,
+            });
+        }
+        let max_age = Duration::from_secs(self.config.optimistic_max_age.into());
+        if !self.config.optimistic || elapsed > ttl + max_age {
+            return None;
+        }
+        Some(CacheHit {
+            reply: stale_reply(&cached.response, request, self.config.optimistic_answer_ttl),
+            stale: true,
+        })
+    }
+
+    /// Claim the background refresh of `request`'s name and type, or `None` when one is
+    /// already running. The refresh counts as running until the guard is dropped.
+    pub fn start_refresh(&self, request: &Message) -> Option<RefreshGuard> {
+        let key = Self::make_key(request)?;
+        lock(&self.refreshing)
+            .insert(key.clone())
+            .then(|| RefreshGuard {
+                refreshing: self.refreshing.clone(),
+                key,
+            })
     }
 
     /// Store the upstream `response` to `request`, if its response code is cacheable.
@@ -136,7 +226,10 @@ impl DnsCache {
         };
 
         if ttl == 0 {
+            // An answer that must not be cached also replaces an expired one: a stale
+            // entry must not keep answering for a name the upstream now says is gone.
             trace!("Not caching {} {:?}: TTL is 0", key.0, key.1);
+            self.cache.invalidate(&key).await;
             return;
         }
 
@@ -152,6 +245,12 @@ impl DnsCache {
             response: response.clone(),
             stored_at: Instant::now(),
             ttl_secs: ttl,
+            keep_secs: u64::from(ttl)
+                + if self.config.optimistic {
+                    u64::from(self.config.optimistic_max_age)
+                } else {
+                    0
+                },
         };
 
         // Insert (TTL is handled by custom expiry policy)
@@ -211,17 +310,40 @@ fn reply_from_cache(
     ttl_secs: u32,
     elapsed: Duration,
 ) -> Message {
-    let mut reply = cached.clone();
-    reply.set_id(request.id());
-    reply.set_recursion_desired(request.recursion_desired());
-    *reply.queries_mut() = request.queries().to_vec();
-
+    let mut reply = reply_to(cached, request);
     let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
     let remaining = ttl_secs.saturating_sub(elapsed);
     age(reply.answers_mut(), elapsed, remaining);
     age(reply.name_servers_mut(), elapsed, remaining);
     age(reply.additionals_mut(), elapsed, remaining);
     reply
+}
+
+/// Rebuild an expired cached response as a stale reply to `request`, with every TTL
+/// set to `answer_ttl`. The AD flag is cleared: the upstream validated the records for
+/// their TTL, and their signatures may have expired since (RFC 4035 section 3.2.3).
+fn stale_reply(cached: &Message, request: &Message, answer_ttl: u32) -> Message {
+    let mut reply = reply_to(cached, request);
+    reply.set_authentic_data(false);
+    set_ttls(reply.answers_mut(), answer_ttl);
+    set_ttls(reply.name_servers_mut(), answer_ttl);
+    set_ttls(reply.additionals_mut(), answer_ttl);
+    reply
+}
+
+/// A copy of `cached` with `request`'s ID, RD flag, and question.
+fn reply_to(cached: &Message, request: &Message) -> Message {
+    let mut reply = cached.clone();
+    reply.set_id(request.id());
+    reply.set_recursion_desired(request.recursion_desired());
+    *reply.queries_mut() = request.queries().to_vec();
+    reply
+}
+
+fn set_ttls(records: &mut [Record], ttl: u32) {
+    for record in records {
+        record.set_ttl(ttl);
+    }
 }
 
 /// Reduce each record's TTL by `elapsed`, but not below `remaining`, the entry's time
@@ -269,7 +391,22 @@ mod tests {
             min_ttl: 10,
             max_ttl: 3600,
             negative_ttl: 60,
+            optimistic: false,
+            optimistic_answer_ttl: 30,
+            optimistic_max_age: 3600,
         }
+    }
+
+    fn optimistic() -> CacheConfig {
+        CacheConfig {
+            optimistic: true,
+            ..config()
+        }
+    }
+
+    /// `secs` seconds from now, as seen by a lookup.
+    fn later(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
     }
 
     fn request(id: u16, name: &str, query_type: RecordType) -> Message {
@@ -336,7 +473,7 @@ mod tests {
         cache.store(&first, &fresh).await;
 
         let second = request(4242, "Example.COM.", RecordType::A);
-        let cached = cache.lookup(&second).await.unwrap();
+        let cached = cache.lookup(&second).await.unwrap().reply;
 
         assert_eq!(cached.id(), 4242);
         assert_eq!(cached.queries(), second.queries());
@@ -379,7 +516,7 @@ mod tests {
         cache
             .store(&missing, &response(&missing, ResponseCode::NXDomain, None))
             .await;
-        let cached = cache.lookup(&missing).await.unwrap();
+        let cached = cache.lookup(&missing).await.unwrap().reply;
         assert_eq!(cached.response_code(), ResponseCode::NXDomain);
 
         let broken = request(2, "broken.test.", RecordType::A);
@@ -417,5 +554,163 @@ mod tests {
 
         let high = response(&first, ResponseCode::NoError, Some(86400));
         assert_eq!(cache.calculate_ttl(&high), Some(300)); // Clamped to max
+    }
+
+    #[tokio::test]
+    async fn test_expired_entry_is_a_miss_without_optimistic() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+
+        assert!(cache.lookup_at(&first, later(301)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_optimistic_serves_an_expired_entry_as_stale_with_the_answer_ttl() {
+        let cache = DnsCache::new(optimistic());
+        let first = request(1, "example.com.", RecordType::A);
+        let fresh = response(&first, ResponseCode::NoError, Some(300));
+        cache.store(&first, &fresh).await;
+
+        let hit = cache.lookup_at(&first, later(100)).await.unwrap();
+        assert!(!hit.stale);
+        assert_eq!(hit.reply.answers()[0].ttl(), 200);
+
+        let second = request(7, "example.com.", RecordType::A);
+        let hit = cache.lookup_at(&second, later(301)).await.unwrap();
+        assert!(hit.stale);
+        assert_eq!(hit.reply.id(), 7);
+        assert_eq!(hit.reply.answers()[0].ttl(), 30);
+        assert_eq!(hit.reply.answers()[0].data(), fresh.answers()[0].data());
+    }
+
+    #[tokio::test]
+    async fn test_optimistic_serves_negative_answers_stale_too() {
+        let cache = DnsCache::new(optimistic());
+        let missing = request(1, "missing.test.", RecordType::A);
+        cache
+            .store(&missing, &response(&missing, ResponseCode::NXDomain, None))
+            .await;
+
+        // negative_ttl is 60
+        let hit = cache.lookup_at(&missing, later(61)).await.unwrap();
+        assert!(hit.stale);
+        assert_eq!(hit.reply.response_code(), ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn test_optimistic_entry_past_max_age_is_a_miss() {
+        let cache = DnsCache::new(optimistic());
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+
+        // optimistic_max_age is 3600, counted from expiry
+        assert!(cache.lookup_at(&first, later(300 + 3599)).await.is_some());
+        assert!(cache.lookup_at(&first, later(300 + 3601)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_storing_a_refreshed_answer_makes_the_entry_fresh_again() {
+        let cache = DnsCache::new(optimistic());
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(600)))
+            .await;
+
+        let hit = cache.lookup_at(&first, later(301)).await.unwrap();
+        assert!(!hit.stale);
+    }
+
+    #[tokio::test]
+    async fn test_stale_answer_is_not_marked_dnssec_authenticated() {
+        // The upstream's RRSIGs may have expired by now (RFC 4035 section 3.2.3).
+        let cache = DnsCache::new(optimistic());
+        let first = request(1, "example.com.", RecordType::A);
+        let mut validated = response(&first, ResponseCode::NoError, Some(300));
+        validated.set_authentic_data(true);
+        cache.store(&first, &validated).await;
+
+        let fresh = cache.lookup_at(&first, later(100)).await.unwrap();
+        assert!(fresh.reply.authentic_data());
+        let stale = cache.lookup_at(&first, later(301)).await.unwrap();
+        assert!(stale.stale);
+        assert!(!stale.reply.authentic_data());
+    }
+
+    #[tokio::test]
+    async fn test_an_answer_not_to_cache_removes_the_stale_entry() {
+        // negative_ttl = 0: the name is gone, so its old address must not answer stale.
+        let cache = DnsCache::new(CacheConfig {
+            negative_ttl: 0,
+            ..optimistic()
+        });
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+        cache
+            .store(&first, &response(&first, ResponseCode::NXDomain, None))
+            .await;
+
+        assert!(cache.lookup_at(&first, later(301)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_servfail_keeps_the_stale_entry() {
+        let cache = DnsCache::new(optimistic());
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+        cache
+            .store(&first, &response(&first, ResponseCode::ServFail, None))
+            .await;
+
+        assert!(cache.lookup_at(&first, later(301)).await.unwrap().stale);
+    }
+
+    #[tokio::test]
+    async fn test_storing_again_restarts_how_long_the_cache_keeps_the_entry() {
+        // Real clock: the cache's own eviction must follow the latest store.
+        let cache = DnsCache::new(CacheConfig {
+            min_ttl: 1,
+            optimistic_max_age: 0,
+            ..optimistic()
+        });
+        let first = request(1, "example.com.", RecordType::A);
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(1)))
+            .await;
+        cache
+            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(cache.lookup(&first).await.is_some());
+    }
+
+    #[test]
+    fn test_one_background_refresh_at_a_time_per_name_and_type() {
+        let cache = DnsCache::new(optimistic());
+        let a = request(1, "example.com.", RecordType::A);
+        let aaaa = request(2, "example.com.", RecordType::AAAA);
+
+        let refresh = cache.start_refresh(&a).unwrap();
+        assert!(
+            cache
+                .start_refresh(&request(3, "EXAMPLE.com.", RecordType::A))
+                .is_none()
+        );
+        assert!(cache.start_refresh(&aaaa).is_some());
+
+        drop(refresh);
+        assert!(cache.start_refresh(&a).is_some());
     }
 }

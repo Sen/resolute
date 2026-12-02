@@ -1,7 +1,7 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, trace, warn};
 
-use crate::cache::DnsCache;
+use crate::cache::{DnsCache, RefreshGuard};
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
 use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
@@ -380,7 +380,8 @@ impl Router {
     }
 
     /// Resolve a DNS query from `client`, and record it in the query log.
-    pub async fn resolve(&self, request: &Message, client: IpAddr) -> Result<Message> {
+    /// A stale answer from the cache starts a background refresh of that query.
+    pub async fn resolve(self: &Arc<Self>, request: &Message, client: IpAddr) -> Result<Message> {
         let started = Instant::now();
         let time_ms = now_ms();
         let query = request
@@ -393,6 +394,7 @@ impl Router {
         trace!("Resolving {} {:?}", query_name, query_type);
 
         let record = |route: Option<RouteRecord>,
+                      stale: bool,
                       rcode: ResponseCode,
                       answers: &[String],
                       error: Option<String>| {
@@ -403,6 +405,7 @@ impl Router {
                     name: normalize_name(&query_name),
                     query_type: format!("{:?}", query_type),
                     route,
+                    stale,
                     rcode: format!("{:?}", rcode),
                     answers: answers.join(", "),
                     error,
@@ -411,35 +414,91 @@ impl Router {
             }
         };
 
-        // Check cache first
-        if let Some(cached_response) = self.cache.lookup(request).await {
-            let answers = self.describe_answers(&cached_response);
+        if let Some(hit) = self.cache.lookup(request).await {
+            let answers = self.describe_answers(&hit.reply);
             info!(
-                "{} {:?} [CACHE] => {}",
+                "{} {:?} [{}] => {}",
                 query_name.trim_end_matches('.'),
                 query_type,
-                result_text(&cached_response, &answers)
+                if hit.stale { "STALE" } else { "CACHE" },
+                result_text(&hit.reply, &answers)
             );
-            record(None, cached_response.response_code(), &answers, None);
-            return Ok(cached_response);
+            record(None, hit.stale, hit.reply.response_code(), &answers, None);
+            if hit.stale
+                && let Some(refresh) = self.cache.start_refresh(request)
+            {
+                let router = self.clone();
+                let request = request.clone();
+                let query = query.clone();
+                tokio::spawn(async move { router.refresh(&request, &query, refresh).await });
+            }
+            return Ok(hit.reply);
         }
+
+        match self.forward(request, query, Origin::Client).await {
+            Forwarded::Answered {
+                route,
+                mut response,
+                answers,
+            } => {
+                response.set_id(request.id());
+                record(Some(route), false, response.response_code(), &answers, None);
+                self.cache.store(request, &response).await;
+                Ok(response)
+            }
+            Forwarded::RateLimited(route) => {
+                let error =
+                    "rate limit used up on every upstream of the fallback chain".to_string();
+                record(Some(route), false, ResponseCode::ServFail, &[], Some(error));
+                Ok(error_response(request, ResponseCode::ServFail))
+            }
+            Forwarded::Failed(route, e) => {
+                let error = format!("{:#}", e);
+                record(Some(route), false, ResponseCode::ServFail, &[], Some(error));
+                Err(e)
+            }
+        }
+    }
+
+    /// Ask the upstreams again about a query a stale answer was given for, and cache the
+    /// answer. On failure the stale entry stays; `_refresh` marks this refresh as running.
+    async fn refresh(&self, request: &Message, query: &Query, _refresh: RefreshGuard) {
+        match self.forward(request, query, Origin::Refresh).await {
+            Forwarded::Answered { response, .. } => self.cache.store(request, &response).await,
+            // Logged by forward, at debug like any rate-limited query
+            Forwarded::RateLimited(_) => {}
+            Forwarded::Failed(route, e) => {
+                warn!(
+                    "[REFRESH] {} {:?} -> {} failed, keeping the stale answer: {:#}",
+                    query.name().to_string().trim_end_matches('.'),
+                    query.query_type(),
+                    route.upstream,
+                    e
+                );
+            }
+        }
+    }
+
+    /// Route `request`, whose question is `query`, and ask its upstream, overflowing along
+    /// the fallback chain and asking again for the GeoIP check; logs each answer it gets.
+    async fn forward(&self, request: &Message, query: &Query, origin: Origin) -> Forwarded {
+        let query_name = query.name().to_string();
+        let query_type = query.query_type();
 
         // Every rate limit along the route's fallback chain is used up: SERVFAIL without
         // asking anyone. Logged at debug, because under load this happens for many packets.
         let rate_limited = |route_record: RouteRecord| {
-            let route_record = RouteRecord {
-                rate_limited: true,
-                ..route_record
-            };
             debug!(
-                "{} {:?} -> {} and its fallbacks are over their rate limits => ServFail",
+                "{}{} {:?} -> {} and its fallbacks are over their rate limits => ServFail",
+                origin.tag(),
                 query_name.trim_end_matches('.'),
                 query_type,
                 route_record.upstream
             );
-            let error = "rate limit used up on every upstream of the fallback chain".to_string();
-            record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
-            error_response(request, ResponseCode::ServFail)
+            Forwarded::RateLimited(RouteRecord {
+                rate_limited: true,
+                ..route_record
+            })
         };
 
         let (route, match_info) = self.routes.select(&query_name);
@@ -448,18 +507,12 @@ impl Router {
             .as_ref()
             .map(|m| format!("{}:{}", m.match_type, m.matched_value));
         let Some(taken) = route.take() else {
-            return Ok(rate_limited(describe_route(
-                route, route, rule_index, matched,
-            )));
+            return rate_limited(describe_route(route, route, rule_index, matched));
         };
         let mut route_record = describe_route(route, taken, rule_index, matched);
         let mut response = match taken.query(request.clone()).await {
             Ok(response) => response,
-            Err(e) => {
-                let error = format!("{:#}", e);
-                record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
-                return Err(e);
-            }
+            Err(e) => return Forwarded::Failed(route_record, e),
         };
         let mut answers = self.describe_answers(&response);
 
@@ -471,37 +524,39 @@ impl Router {
             // The check's chain may lead to where this answer came from; then it stands.
             && let Some(checked) = check.route.take_unless_reaching(taken)
         {
-            log_answer(&query_name, query_type, &route_record, &response, &answers);
+            log_answer(
+                origin,
+                &query_name,
+                query_type,
+                &route_record,
+                &response,
+                &answers,
+            );
             let matched = Some(format!("geoip:!{}", check.country));
             let Some(taken) = checked else {
-                return Ok(rate_limited(describe_route(
-                    &check.route,
-                    &check.route,
-                    None,
-                    matched,
-                )));
+                return rate_limited(describe_route(&check.route, &check.route, None, matched));
             };
             route_record = describe_route(&check.route, taken, None, matched);
             response = match taken.query(request.clone()).await {
                 Ok(response) => response,
-                Err(e) => {
-                    let error = format!("{:#}", e);
-                    record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
-                    return Err(e);
-                }
+                Err(e) => return Forwarded::Failed(route_record, e),
             };
             answers = self.describe_answers(&response);
         }
 
-        // Ensure response has correct ID
-        response.set_id(request.id());
-        log_answer(&query_name, query_type, &route_record, &response, &answers);
-        record(Some(route_record), response.response_code(), &answers, None);
-
-        // Cache the response
-        self.cache.store(request, &response).await;
-
-        Ok(response)
+        log_answer(
+            origin,
+            &query_name,
+            query_type,
+            &route_record,
+            &response,
+            &answers,
+        );
+        Forwarded::Answered {
+            route: route_record,
+            response,
+            answers,
+        }
     }
 
     /// Get cache statistics
@@ -523,6 +578,37 @@ impl Router {
             })
             .collect()
     }
+}
+
+/// Who a query is forwarded for: a client waiting for the answer, or a background refresh
+/// of a stale cache entry. Log lines of a refresh start with `[REFRESH]`.
+#[derive(Clone, Copy)]
+enum Origin {
+    Client,
+    Refresh,
+}
+
+impl Origin {
+    fn tag(self) -> &'static str {
+        match self {
+            Origin::Client => "",
+            Origin::Refresh => "[REFRESH] ",
+        }
+    }
+}
+
+/// How forwarding a query to the upstreams ended.
+enum Forwarded {
+    Answered {
+        route: RouteRecord,
+        response: Message,
+        /// The response's addresses as logged, `ip(CC)`
+        answers: Vec<String>,
+    },
+    /// Every rate limit along the chain was used up, so no upstream was asked
+    RateLimited(RouteRecord),
+    /// The upstream could not be reached or did not answer
+    Failed(RouteRecord, anyhow::Error),
 }
 
 /// How a query was routed: `chosen` is the route its rule picked, `taken` the one along
@@ -552,8 +638,10 @@ fn none_in_country(ips: &[IpAddr], in_country: impl Fn(IpAddr) -> bool) -> bool 
 
 /// Log where a query went and what came back, as
 /// `name TYPE [rule#N match | default] -> upstream via proxy [ECS:subnet] => answers`,
-/// with `(overflow from <upstream>)` after the proxy when a rate limit sent it to a fallback.
+/// with `(overflow from <upstream>)` after the proxy when a rate limit sent it to a fallback,
+/// and `[REFRESH] ` in front for a background refresh.
 fn log_answer(
+    origin: Origin,
     query_name: &str,
     query_type: RecordType,
     route: &RouteRecord,
@@ -570,7 +658,8 @@ fn log_answer(
         None => String::new(),
     };
     info!(
-        "{} {:?} [{}] -> {} via {}{} [ECS:{}] => {}",
+        "{}{} {:?} [{}] -> {} via {}{} [ECS:{}] => {}",
+        origin.tag(),
         query_name.trim_end_matches('.'),
         query_type,
         label,
