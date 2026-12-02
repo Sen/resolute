@@ -13,8 +13,7 @@ use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, trace, warn};
 
 use super::UpstreamClient;
-use crate::config::{EdnsSubnet, ProxyConfig};
-use crate::edns::add_edns_client_subnet;
+use crate::config::ProxyConfig;
 
 /// DNS over TLS client
 pub struct DotClient {
@@ -149,17 +148,11 @@ impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 
 #[async_trait]
 impl UpstreamClient for DotClient {
-    async fn query(&self, mut message: Message, edns_subnet: Option<EdnsSubnet>) -> Result<Message> {
-        // Add EDNS Client Subnet if specified
-        if let Some(ref subnet) = edns_subnet {
-            add_edns_client_subnet(&mut message, subnet);
-        }
-
+    async fn query(&self, message: Message) -> Result<Message> {
         debug!(
-            "[{}] DOT query for {:?} (ECS: {:?})",
+            "[{}] DOT query for {:?}",
             self.name,
-            message.queries().first().map(|q| q.name().to_string()),
-            edns_subnet
+            message.queries().first().map(|q| q.name().to_string())
         );
 
         self.send_query(&message).await
@@ -201,7 +194,7 @@ mod tests {
         .unwrap();
 
         let query = create_test_query("example.com");
-        let response = client.query(query, None).await.unwrap();
+        let response = client.query(query).await.unwrap();
 
         assert!(!response.answers().is_empty());
     }

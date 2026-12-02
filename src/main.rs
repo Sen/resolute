@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
 
     // Initialize router (loads domain lists)
     let listen_addrs = config.server.listen.clone();
-    let router = Router::new(config, geoip)
+    let router = Router::from_config(config, geoip)
         .await
         .context("Failed to initialize router")?;
     let router = Arc::new(router);

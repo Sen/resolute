@@ -3,22 +3,39 @@
 mod doh;
 mod dot;
 
-pub use doh::DohClient;
-pub use dot::DotClient;
-
-use crate::config::EdnsSubnet;
 use anyhow::Result;
 use async_trait::async_trait;
 use hickory_proto::op::Message;
+use std::sync::Arc;
 
-/// Trait for upstream DNS clients
+use crate::config::{ProxyConfig, UpstreamConfig};
+use doh::DohClient;
+use dot::DotClient;
+
+/// Trait for upstream DNS clients: transport only, the message is sent as given.
 #[async_trait]
 pub trait UpstreamClient: Send + Sync {
     /// Send a DNS query and receive a response
-    async fn query(&self, message: Message, edns_subnet: Option<EdnsSubnet>) -> Result<Message>;
+    async fn query(&self, message: Message) -> Result<Message>;
 
     /// Get the name/identifier of this upstream
     #[allow(dead_code)]
     fn name(&self) -> &str;
 }
 
+/// Build the network client for an upstream, optionally through a proxy.
+pub fn connect(
+    name: String,
+    upstream: &UpstreamConfig,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Arc<dyn UpstreamClient>> {
+    Ok(match upstream {
+        UpstreamConfig::Doh { url, .. } => Arc::new(DohClient::with_proxy(name, url.clone(), proxy)?),
+        UpstreamConfig::Dot { server, hostname, .. } => Arc::new(DotClient::with_proxy(
+            name,
+            server.clone(),
+            hostname.clone(),
+            proxy,
+        )?),
+    })
+}

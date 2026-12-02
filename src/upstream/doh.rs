@@ -11,8 +11,7 @@ use std::time::Duration;
 use tracing::{debug, trace};
 
 use super::UpstreamClient;
-use crate::config::{EdnsSubnet, ProxyConfig};
-use crate::edns::add_edns_client_subnet;
+use crate::config::ProxyConfig;
 
 /// DNS over HTTPS client
 pub struct DohClient {
@@ -115,17 +114,11 @@ impl DohClient {
 
 #[async_trait]
 impl UpstreamClient for DohClient {
-    async fn query(&self, mut message: Message, edns_subnet: Option<EdnsSubnet>) -> Result<Message> {
-        // Add EDNS Client Subnet if specified
-        if let Some(ref subnet) = edns_subnet {
-            add_edns_client_subnet(&mut message, subnet);
-        }
-
+    async fn query(&self, message: Message) -> Result<Message> {
         debug!(
-            "[{}] DOH query for {:?} (ECS: {:?})",
+            "[{}] DOH query for {:?}",
             self.name,
-            message.queries().first().map(|q| q.name().to_string()),
-            edns_subnet
+            message.queries().first().map(|q| q.name().to_string())
         );
 
         // Try POST first (more reliable for larger queries), fall back to GET
@@ -173,7 +166,7 @@ mod tests {
         .unwrap();
 
         let query = create_test_query("example.com");
-        let response = client.query(query, None).await.unwrap();
+        let response = client.query(query).await.unwrap();
 
         assert!(!response.answers().is_empty());
     }
