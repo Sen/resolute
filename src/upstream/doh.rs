@@ -2,11 +2,11 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
-use reqwest::{Client, Proxy};
+use reqwest::{Client, Proxy, Response, StatusCode};
 use std::time::Duration;
 use tracing::{debug, trace};
 
@@ -58,58 +58,60 @@ impl DohClient {
     }
 
     /// Send query using GET method (RFC 8484)
-    async fn query_get(&self, message: &Message) -> Result<Message> {
+    async fn send_get(&self, message: &Message) -> Result<Response> {
         let wire_format = message.to_vec()?;
         let encoded = URL_SAFE_NO_PAD.encode(&wire_format);
 
         let url = format!("{}?dns={}", self.url, encoded);
         trace!("DOH GET request to {}", url);
 
-        let response = self
-            .client
+        self.client
             .get(&url)
             .header("Accept", "application/dns-message")
             .send()
             .await
-            .context("DOH GET request failed")?;
-
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("DOH server returned error status: {}", status);
-        }
-
-        let body = response.bytes().await.context("Failed to read DOH response body")?;
-        let dns_response = Message::from_bytes(&body).context("Failed to parse DOH response")?;
-
-        Ok(dns_response)
+            .context("DOH GET request failed")
     }
 
     /// Send query using POST method (RFC 8484)
-    async fn query_post(&self, message: &Message) -> Result<Message> {
+    async fn send_post(&self, message: &Message) -> Result<Response> {
         let wire_format = message.to_vec()?;
 
-        trace!("DOH POST request to {} ({} bytes)", self.url, wire_format.len());
+        trace!(
+            "DOH POST request to {} ({} bytes)",
+            self.url,
+            wire_format.len()
+        );
 
-        let response = self
-            .client
+        self.client
             .post(&self.url)
             .header("Content-Type", "application/dns-message")
             .header("Accept", "application/dns-message")
             .body(wire_format)
             .send()
             .await
-            .context("DOH POST request failed")?;
-
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("DOH server returned error status: {}", status);
-        }
-
-        let body = response.bytes().await.context("Failed to read DOH response body")?;
-        let dns_response = Message::from_bytes(&body).context("Failed to parse DOH response")?;
-
-        Ok(dns_response)
+            .context("DOH POST request failed")
     }
+}
+
+/// Statuses that say the server does not take a DNS message by POST, so GET may work.
+const POST_REJECTED: [StatusCode; 3] = [
+    StatusCode::METHOD_NOT_ALLOWED,
+    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    StatusCode::NOT_IMPLEMENTED,
+];
+
+/// The DNS message in a DoH reply, or an error for any non-success status.
+async fn read_message(response: Response) -> Result<Message> {
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("DOH server returned error status: {}", status);
+    }
+    let body = response
+        .bytes()
+        .await
+        .context("Failed to read DOH response body")?;
+    Message::from_bytes(&body).context("Failed to parse DOH response")
 }
 
 #[async_trait]
@@ -121,14 +123,19 @@ impl UpstreamClient for DohClient {
             message.queries().first().map(|q| q.name().to_string())
         );
 
-        // Try POST first (more reliable for larger queries), fall back to GET
-        match self.query_post(&message).await {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                debug!("DOH POST failed, trying GET: {}", e);
-                self.query_get(&message).await
-            }
+        // POST first (more reliable for larger queries). GET only when the server rejects
+        // the method: retrying a timeout or a 429 would send the query twice on one
+        // rate-limit token, to a server that may already be throttling us.
+        let response = self.send_post(&message).await?;
+        if POST_REJECTED.contains(&response.status()) {
+            debug!(
+                "[{}] DOH server rejected POST with {}, trying GET",
+                self.name,
+                response.status()
+            );
+            return read_message(self.send_get(&message).await?).await;
         }
+        read_message(response).await
     }
 
     fn name(&self) -> &str {
@@ -141,6 +148,7 @@ mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
+    use std::sync::{Arc, Mutex};
 
     fn create_test_query(domain: &str) -> Message {
         let mut message = Message::new();
@@ -154,6 +162,57 @@ mod tests {
         message.add_query(query);
 
         message
+    }
+
+    /// Start a local DoH server whose POST answers `post_status` and whose GET echoes the
+    /// query back; returns its URL and the methods it received, in order.
+    async fn fake_server(post_status: StatusCode) -> (String, Arc<Mutex<Vec<&'static str>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (on_post, on_get) = (seen.clone(), seen.clone());
+        let app = axum::Router::new().route(
+            "/dns-query",
+            axum::routing::post(move || async move {
+                on_post.lock().unwrap().push("POST");
+                post_status
+            })
+            .get(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                    on_get.lock().unwrap().push("GET");
+                    let encoded = query.unwrap().strip_prefix("dns=").unwrap().to_string();
+                    URL_SAFE_NO_PAD.decode(encoded).unwrap()
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/dns-query", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn test_rejected_post_is_retried_once_with_get() {
+        let (url, seen) = fake_server(StatusCode::METHOD_NOT_ALLOWED).await;
+        let client = DohClient::new("fake".to_string(), url).unwrap();
+        let response = client
+            .query(create_test_query("example.com."))
+            .await
+            .unwrap();
+        assert_eq!(response.id(), 1234);
+        assert_eq!(*seen.lock().unwrap(), ["POST", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn test_throttled_or_failed_post_is_not_retried() {
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            let (url, seen) = fake_server(status).await;
+            let client = DohClient::new("fake".to_string(), url).unwrap();
+            let err = client
+                .query(create_test_query("example.com."))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(status.as_str()), "{err}");
+            assert_eq!(*seen.lock().unwrap(), ["POST"]);
+        }
     }
 
     #[tokio::test]

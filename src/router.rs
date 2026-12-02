@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::cache::DnsCache;
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
@@ -15,6 +15,8 @@ use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
 use crate::geoip::GeoIpLookup;
 use crate::query_log::{QueryLog, QueryRecord, RouteRecord, now_ms};
+use crate::rate_limit::RateLimiter;
+use crate::server::error_response;
 use crate::upstream::{self, UpstreamClient};
 
 /// Where a query goes once routed: an upstream client plus the ECS to attach.
@@ -23,16 +25,71 @@ struct Route {
     upstream_name: String,
     proxy_name: Option<String>,
     edns_subnet: Option<EdnsSubnet>,
+    endpoint: Endpoint,
+    /// Route to the upstream's fallback, taking the queries over its rate limit
+    fallback: Option<Box<Route>>,
+}
+
+/// The client for one (upstream, proxy) pair and its rate limit, shared by every route using it.
+#[derive(Clone)]
+struct Endpoint {
     client: Arc<dyn UpstreamClient>,
+    limiter: Option<Arc<RateLimiter>>,
 }
 
 impl Route {
+    /// The first route along the fallback chain with rate limit left, taking one query of
+    /// its limit; `None` when every limit on the chain is used up.
+    fn take(&self) -> Option<&Route> {
+        let mut route = self;
+        loop {
+            if route.try_acquire() {
+                return Some(route);
+            }
+            route = route.fallback.as_deref()?;
+        }
+    }
+
+    /// `take` for a query that `answered` already answered: `None` when the chain reaches
+    /// `answered`'s destination before a route with rate limit left, since asking it again
+    /// would repeat the query; `Some(None)` when every limit before it is used up.
+    fn take_unless_reaching(&self, answered: &Route) -> Option<Option<&Route>> {
+        let mut route = self;
+        loop {
+            if route.same_destination(answered) {
+                return None;
+            }
+            if route.try_acquire() {
+                return Some(Some(route));
+            }
+            match route.fallback.as_deref() {
+                Some(next) => route = next,
+                None => return Some(None),
+            }
+        }
+    }
+
+    /// Take one query of this route's rate limit; always true without a limit.
+    fn try_acquire(&self) -> bool {
+        self.endpoint
+            .limiter
+            .as_ref()
+            .is_none_or(|limiter| limiter.try_acquire())
+    }
+
+    /// Whether both routes send a query the same way: same upstream, proxy, and ECS.
+    fn same_destination(&self, other: &Route) -> bool {
+        self.upstream_name == other.upstream_name
+            && self.proxy_name == other.proxy_name
+            && self.edns_subnet == other.edns_subnet
+    }
+
     /// Attach this route's ECS (the only place ECS is added) and send the query.
     async fn query(&self, mut message: Message) -> Result<Message> {
         if let Some(subnet) = &self.edns_subnet {
             add_edns_client_subnet(&mut message, subnet);
         }
-        self.client.query(message).await
+        self.endpoint.client.query(message).await
     }
 }
 
@@ -78,7 +135,7 @@ struct GeoIpCheckRoute {
 impl Routes {
     /// Compile every rule and the default into a `Route`. `domain_lists[i]` holds the
     /// loaded domain lists of `config.rules[i]`, merged here with the rule's own entries.
-    /// Clients are shared per (upstream, proxy).
+    /// Clients and rate limits are shared per (upstream, proxy).
     fn compile(
         config: &Config,
         domain_lists: Vec<DomainList>,
@@ -158,13 +215,13 @@ fn rule_domains(rule: &Rule, loaded: DomainList) -> DomainList {
 }
 
 /// Build one route. Rule and default share this: an override wins over the upstream's
-/// own proxy / EDNS mode.
+/// own proxy / EDNS mode. A fallback route uses its upstream's own proxy and EDNS mode.
 fn build_route(
     config: &Config,
     upstream_name: &str,
     proxy_override: Option<&String>,
     edns_override: Option<&EdnsClientIp>,
-    clients: &mut HashMap<(String, Option<String>), Arc<dyn UpstreamClient>>,
+    endpoints: &mut HashMap<(String, Option<String>), Endpoint>,
     connect: &mut Connect,
 ) -> Result<Route> {
     let upstream = config
@@ -176,25 +233,38 @@ fn build_route(
     let edns_subnet = config.resolve_edns_subnet(edns_mode, proxy_name.as_deref());
 
     let key = (upstream_name.to_string(), proxy_name.clone());
-    let client = match clients.get(&key) {
-        Some(client) => client.clone(),
+    let endpoint = match endpoints.get(&key) {
+        Some(endpoint) => endpoint.clone(),
         None => {
             let via = proxy_name.as_deref().unwrap_or("direct");
             let proxy_config = proxy_name
                 .as_ref()
                 .and_then(|name| config.proxies.get(name));
-            let client = connect(format!("{}@{}", upstream_name, via), upstream, proxy_config)?;
+            let endpoint = Endpoint {
+                client: connect(format!("{}@{}", upstream_name, via), upstream, proxy_config)?,
+                limiter: upstream
+                    .max_qps()
+                    .map(|max_qps| Arc::new(RateLimiter::new(max_qps))),
+            };
             info!("Initialized upstream: {} via {}", upstream_name, via);
-            clients.insert(key, client.clone());
-            client
+            endpoints.insert(key, endpoint.clone());
+            endpoint
         }
+    };
+    // Config validation rejects fallback loops, so this recursion ends.
+    let fallback = match upstream.fallback() {
+        Some(name) => Some(Box::new(build_route(
+            config, name, None, None, endpoints, connect,
+        )?)),
+        None => None,
     };
 
     Ok(Route {
         upstream_name: upstream_name.to_string(),
         proxy_name,
         edns_subnet,
-        client,
+        endpoint,
+        fallback,
     })
 }
 
@@ -354,17 +424,36 @@ impl Router {
             return Ok(cached_response);
         }
 
-        let (route, match_info) = self.routes.select(&query_name);
-        let mut route_record = RouteRecord {
-            rule_index: match_info.as_ref().map(|m| m.rule_index as u32),
-            matched: match_info
-                .as_ref()
-                .map(|m| format!("{}:{}", m.match_type, m.matched_value)),
-            upstream: route.upstream_name.clone(),
-            proxy: route.proxy_name.clone(),
-            ecs: route.edns_subnet.as_ref().map(ecs_text),
+        // Every rate limit along the route's fallback chain is used up: SERVFAIL without
+        // asking anyone. Logged at debug, because under load this happens for many packets.
+        let rate_limited = |route_record: RouteRecord| {
+            let route_record = RouteRecord {
+                rate_limited: true,
+                ..route_record
+            };
+            debug!(
+                "{} {:?} -> {} and its fallbacks are over their rate limits => ServFail",
+                query_name.trim_end_matches('.'),
+                query_type,
+                route_record.upstream
+            );
+            let error = "rate limit used up on every upstream of the fallback chain".to_string();
+            record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
+            error_response(request, ResponseCode::ServFail)
         };
-        let mut response = match route.query(request.clone()).await {
+
+        let (route, match_info) = self.routes.select(&query_name);
+        let rule_index = match_info.as_ref().map(|m| m.rule_index as u32);
+        let matched = match_info
+            .as_ref()
+            .map(|m| format!("{}:{}", m.match_type, m.matched_value));
+        let Some(taken) = route.take() else {
+            return Ok(rate_limited(describe_route(
+                route, route, rule_index, matched,
+            )));
+        };
+        let mut route_record = describe_route(route, taken, rule_index, matched);
+        let mut response = match taken.query(request.clone()).await {
             Ok(response) => response,
             Err(e) => {
                 let error = format!("{:#}", e);
@@ -379,16 +468,21 @@ impl Router {
             && none_in_country(&extract_response_ips(&response), |ip| {
                 self.geoip.is_country(ip, &check.country)
             })
+            // The check's chain may lead to where this answer came from; then it stands.
+            && let Some(checked) = check.route.take_unless_reaching(taken)
         {
             log_answer(&query_name, query_type, &route_record, &response, &answers);
-            route_record = RouteRecord {
-                rule_index: None,
-                matched: Some(format!("geoip:!{}", check.country)),
-                upstream: check.route.upstream_name.clone(),
-                proxy: check.route.proxy_name.clone(),
-                ecs: check.route.edns_subnet.as_ref().map(ecs_text),
+            let matched = Some(format!("geoip:!{}", check.country));
+            let Some(taken) = checked else {
+                return Ok(rate_limited(describe_route(
+                    &check.route,
+                    &check.route,
+                    None,
+                    matched,
+                )));
             };
-            response = match check.route.query(request.clone()).await {
+            route_record = describe_route(&check.route, taken, None, matched);
+            response = match taken.query(request.clone()).await {
                 Ok(response) => response,
                 Err(e) => {
                     let error = format!("{:#}", e);
@@ -431,13 +525,34 @@ impl Router {
     }
 }
 
+/// How a query was routed: `chosen` is the route its rule picked, `taken` the one along
+/// `chosen`'s fallback chain that it went to.
+fn describe_route(
+    chosen: &Route,
+    taken: &Route,
+    rule_index: Option<u32>,
+    matched: Option<String>,
+) -> RouteRecord {
+    RouteRecord {
+        rule_index,
+        matched,
+        upstream: taken.upstream_name.clone(),
+        proxy: taken.proxy_name.clone(),
+        ecs: taken.edns_subnet.as_ref().map(ecs_text),
+        overflow_from: (taken.upstream_name != chosen.upstream_name)
+            .then(|| chosen.upstream_name.clone()),
+        rate_limited: false,
+    }
+}
+
 /// Whether a GeoIP check asks again: the answer has addresses and none is in the country.
 fn none_in_country(ips: &[IpAddr], in_country: impl Fn(IpAddr) -> bool) -> bool {
     !ips.is_empty() && !ips.iter().any(|&ip| in_country(ip))
 }
 
 /// Log where a query went and what came back, as
-/// `name TYPE [rule#N match | default] -> upstream via proxy [ECS:subnet] => answers`.
+/// `name TYPE [rule#N match | default] -> upstream via proxy [ECS:subnet] => answers`,
+/// with `(overflow from <upstream>)` after the proxy when a rate limit sent it to a fallback.
 fn log_answer(
     query_name: &str,
     query_type: RecordType,
@@ -450,13 +565,18 @@ fn log_answer(
         (None, Some(matched)) => format!("default {}", matched),
         _ => "default".to_string(),
     };
+    let overflow = match &route.overflow_from {
+        Some(from) => format!(" (overflow from {})", from),
+        None => String::new(),
+    };
     info!(
-        "{} {:?} [{}] -> {} via {} [ECS:{}] => {}",
+        "{} {:?} [{}] -> {} via {}{} [ECS:{}] => {}",
         query_name.trim_end_matches('.'),
         query_type,
         label,
         route.upstream,
         route.proxy.as_deref().unwrap_or("direct"),
+        overflow,
         route.ecs.as_deref().unwrap_or("none"),
         result_text(response, answers)
     );
@@ -562,10 +682,12 @@ country = "cn"
 upstream = "check"
 "#;
 
-    /// Compile CONFIG with fake upstreams; returns the routes, the labels of every
+    /// Compile `config` with fake upstreams; returns the routes, the labels of every
     /// client created, and the log of queries the fakes received.
-    fn compile() -> (Routes, Vec<String>, Arc<Mutex<Vec<(String, Message)>>>) {
-        let config = Config::parse(CONFIG).unwrap();
+    type Seen = Arc<Mutex<Vec<(String, Message)>>>;
+
+    fn compile(config: &str) -> (Routes, Vec<String>, Seen) {
+        let config = Config::parse(config).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut connected = Vec::new();
         let mut connect = |label: String, _: &UpstreamConfig, _: Option<&ProxyConfig>| {
@@ -598,7 +720,7 @@ upstream = "check"
 
     #[tokio::test]
     async fn test_rule_without_override_uses_upstream_proxy_and_ecs() {
-        let (routes, _, seen) = compile();
+        let (routes, _, seen) = compile(CONFIG);
         assert_eq!(
             send(&routes, &seen, "inherit.test.").await,
             (
@@ -611,7 +733,7 @@ upstream = "check"
 
     #[tokio::test]
     async fn test_rule_override_beats_upstream_proxy_and_ecs() {
-        let (routes, _, seen) = compile();
+        let (routes, _, seen) = compile(CONFIG);
         assert_eq!(
             send(&routes, &seen, "override.test.").await,
             (
@@ -624,7 +746,7 @@ upstream = "check"
 
     #[tokio::test]
     async fn test_default_uses_upstream_proxy_but_its_own_ecs_mode() {
-        let (routes, _, seen) = compile();
+        let (routes, _, seen) = compile(CONFIG);
         // [default] has no edns_client_ip, so it sends none even though the upstream says "proxy".
         assert_eq!(
             send(&routes, &seen, "unmatched.test.").await,
@@ -634,13 +756,188 @@ upstream = "check"
 
     #[test]
     fn test_routes_share_one_client_per_upstream_and_proxy() {
-        let (_, connected, _) = compile();
+        let (_, connected, _) = compile(CONFIG);
         assert_eq!(connected, vec!["up@p1", "up@p2", "check@p2"]);
+    }
+
+    const RATE_LIMIT_CONFIG: &str = r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[proxies.p1]
+url = "socks5://127.0.0.1:1080"
+outbound_ip = "198.51.100.1"
+
+[proxies.p2]
+url = "socks5://127.0.0.1:1081"
+outbound_ip = "198.51.100.2"
+
+[upstreams.limited]
+type = "doh"
+url = "https://limited.invalid/dns-query"
+max_qps = 2
+fallback = "spare"
+
+[upstreams.spare]
+type = "doh"
+url = "https://spare.invalid/dns-query"
+proxy = "p2"
+edns_client_ip = "proxy"
+max_qps = 1
+
+[[rules]]
+domain = ["direct.test"]
+upstream = "limited"
+
+[[rules]]
+domain = ["proxied.test"]
+upstream = "limited"
+proxy = "p1"
+edns_client_ip = "203.0.113.0/24"
+
+[default]
+upstream = "spare"
+"#;
+
+    /// Where each of `count` queries for `name` goes: the client label, or `None` when
+    /// every rate limit on the chain is used up.
+    fn take_many(routes: &Routes, name: &str, count: usize) -> Vec<Option<String>> {
+        let (route, _) = routes.select(name);
+        (0..count)
+            .map(|_| route.take().map(|r| r.endpoint.client.name().to_string()))
+            .collect()
+    }
+
+    /// Default `a` and GeoIP check `b` with the given extra lines each.
+    fn compile_check(a: &str, b: &str) -> Routes {
+        let config = format!(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[upstreams.a]
+type = "doh"
+url = "https://a.invalid/dns-query"
+{a}
+
+[upstreams.b]
+type = "doh"
+url = "https://b.invalid/dns-query"
+{b}
+
+[default]
+upstream = "a"
+
+[default.geoip_check]
+country = "CN"
+upstream = "b"
+"#
+        );
+        compile(&config).0
+    }
+
+    /// Send one default-route query, then run the GeoIP check on it; returns which
+    /// upstream answered first and what the check does ("ask <upstream>", "rate limited",
+    /// or "keep" when it would repeat the first query).
+    fn check_once(routes: &Routes) -> (String, String) {
+        let (route, _) = routes.select("other.test.");
+        let taken = route.take().unwrap();
+        let check = &routes.geoip_check.as_ref().unwrap().route;
+        let step = match check.take_unless_reaching(taken) {
+            Some(Some(asked)) => format!("ask {}", asked.upstream_name),
+            Some(None) => "rate limited".to_string(),
+            None => "keep".to_string(),
+        };
+        (taken.upstream_name.clone(), step)
+    }
+
+    #[test]
+    fn test_geoip_check_whose_fallback_leads_back_keeps_the_answer() {
+        let routes = compile_check("max_qps = 2", "max_qps = 1\nfallback = \"a\"");
+        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
+        // b is used up and falls back to a, which gave the answer: no second query to a.
+        assert_eq!(check_once(&routes), ("a".into(), "keep".into()));
+    }
+
+    #[test]
+    fn test_default_overflowing_to_the_geoip_check_upstream_keeps_the_answer() {
+        let routes = compile_check("max_qps = 1\nfallback = \"b\"", "max_qps = 2");
+        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
+        assert_eq!(check_once(&routes), ("b".into(), "keep".into()));
+    }
+
+    #[test]
+    fn test_geoip_check_with_every_limit_used_up_is_rate_limited() {
+        let routes = compile_check("max_qps = 2", "max_qps = 1");
+        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
+        assert_eq!(check_once(&routes), ("a".into(), "rate limited".into()));
+    }
+
+    #[test]
+    fn test_over_its_rate_limit_a_route_overflows_to_its_fallback_then_runs_out() {
+        let (routes, _, _) = compile(RATE_LIMIT_CONFIG);
+        assert_eq!(
+            take_many(&routes, "direct.test.", 4),
+            [
+                Some("limited@direct".to_string()),
+                Some("limited@direct".to_string()),
+                Some("spare@p2".to_string()),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn test_rate_limits_are_counted_per_upstream_and_proxy() {
+        let (routes, _, _) = compile(RATE_LIMIT_CONFIG);
+        take_many(&routes, "direct.test.", 2);
+        // limited@p1 has its own two queries; the default shares spare@p2 with the fallback.
+        assert_eq!(
+            take_many(&routes, "proxied.test.", 2),
+            [
+                Some("limited@p1".to_string()),
+                Some("limited@p1".to_string())
+            ]
+        );
+        assert_eq!(
+            take_many(&routes, "other.test.", 2),
+            [Some("spare@p2".to_string()), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_overflow_uses_the_fallback_upstreams_own_proxy_and_ecs() {
+        let (routes, _, seen) = compile(RATE_LIMIT_CONFIG);
+        take_many(&routes, "proxied.test.", 2);
+        let (route, _) = routes.select("proxied.test.");
+        let taken = route.take().unwrap();
+        let record = describe_route(route, taken, Some(2), None);
+        assert_eq!(
+            (record.upstream.as_str(), record.proxy.as_deref()),
+            ("spare", Some("p2"))
+        );
+        assert_eq!(record.overflow_from.as_deref(), Some("limited"));
+
+        let mut message = Message::new();
+        message.add_query(Query::query(
+            Name::from_ascii("proxied.test.").unwrap(),
+            RecordType::A,
+        ));
+        taken.query(message).await.unwrap();
+        let (_, sent) = seen.lock().unwrap().pop().unwrap();
+        let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
+        assert_eq!(ecs.as_deref(), Some("198.51.100.2"));
     }
 
     #[tokio::test]
     async fn test_geoip_check_route_uses_its_upstream_proxy_and_ecs() {
-        let (routes, _, seen) = compile();
+        let (routes, _, seen) = compile(CONFIG);
         let check = routes.geoip_check.as_ref().unwrap();
         assert_eq!(check.country, "CN");
 

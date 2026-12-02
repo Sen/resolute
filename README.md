@@ -93,6 +93,31 @@ edns_client_ip = "local"  # needs [default] local_ip
 
 Write a direct upstream's address as an IP, as above. Resolute looks up a hostname in a DoH `url` or a DoT `server` through the system resolver. If the system resolver is Resolute itself, the lookup comes back to Resolute, which may route it to that same upstream and loop until it times out. A hostname is safe when the upstream goes through a proxy (SOCKS5 or HTTP for DoH, SOCKS5 for DoT), because the proxy looks it up.
 
+### Rate Limits
+
+Public resolvers limit how often one IP may ask. AliDNS's free service, for example, throttles one source IP above 20 queries per second and lowers that limit when it is under load. Give an upstream a `max_qps` below the provider's limit, and a `fallback` that takes the queries over it:
+
+```toml
+[upstreams.alidns]
+type = "doh"
+url = "https://223.5.5.5/dns-query"
+max_qps = 15
+fallback = "dnspod"
+
+[upstreams.dnspod]
+type = "doh"
+url = "https://1.12.12.12/dns-query"
+max_qps = 15
+```
+
+- `max_qps` counts the queries Resolute actually sends, through each egress IP separately: `alidns` direct and `alidns` through a proxy each get `max_qps`. Cache answers do not count. Failed queries do. A DoH upstream that rejects POST (405, 415, or 501) is asked again by GET on the same count; any other error, such as 429, is not retried. A reused DoT connection that the server already closed is retried once on a new connection, also on the same count, so that retry can exceed `max_qps` by one query.
+- A query over the limit goes to `fallback` at once, with the fallback's own `proxy`, `edns_client_ip`, and `max_qps`, not the rule's. A full fallback passes it on to its own `fallback`.
+- When every upstream on the chain is full, the query is answered with SERVFAIL. The dashboard counts it as failed but not as a query to any upstream.
+- When the GeoIP check's chain (`upstream`, then its fallbacks) reaches the upstream, proxy, and ECS that already answered before one with rate limit left, that answer is kept and not asked again. When every limit before it is used up, the query is answered with SERVFAIL.
+- The fallback takes only queries over the limit. A query that fails or times out on its upstream is answered with SERVFAIL, not retried on the fallback.
+- Startup fails when a `fallback` names an unknown upstream, when an upstream has a `fallback` but no `max_qps`, or when the fallbacks form a loop.
+- The log line of an overflowed query shows `-> dnspod via direct (overflow from alidns)`, and the query log shows `overflow from alidns` next to the upstream.
+
 ### Proxy Configuration
 
 ```toml

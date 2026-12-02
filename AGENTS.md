@@ -8,6 +8,7 @@ Resolute is a DNS proxy written in Rust. It listens on UDP and TCP (IPv4 and IPv
 - `src/server.rs`: UDP and TCP listeners, one per listen address.
 - `src/router.rs`: rule matching and upstream selection, plus the per-query log line.
 - `src/upstream/`: `mod.rs` holds the upstream trait; `doh.rs` (reqwest) and `dot.rs` (tokio-rustls) implement it.
+- `src/rate_limit.rs`: the token bucket behind an upstream's `max_qps`.
 - `src/cache.rs` (moka), `src/edns.rs` (EDNS Client Subnet), `src/geoip.rs` (maxminddb), `src/domain_list.rs` (v2fly `dlc.dat`), `src/config.rs` (TOML schema).
 - `src/query_log.rs`: the SQLite query log behind `[web]`. `src/web.rs`: the dashboard and query log pages (axum). Their HTML is in `templates/` (askama). `assets/` holds the vendored `htmx.min.js` (4.0.2) and the generated `app.css`; both are embedded in the binary.
 

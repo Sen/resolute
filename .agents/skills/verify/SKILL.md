@@ -26,6 +26,7 @@ WEB=1 WEB_USER=admin WEB_PASS=s3cret $V launch  # ...with Basic Auth
 WEB=1 BROKEN=1 $V launch  # also add a last rule sending broken.test to an unreachable upstream
 GEOCHECK=1 $V launch # add [default.geoip_check]: default answers with no CN address are asked again of cloudflare
 STALL=1 $V launch    # add a last rule sending stalled.test to a DoT upstream that never replies
+RATELIMIT=1 $V launch # cloudflare: max_qps = 2, fallback google; google: max_qps = 2 (see features/upstreams.md)
 ```
 
 What it does:
@@ -72,6 +73,7 @@ The handle to assert on is the router's log line for each query:
 ```
 <name> <TYPE> [rule#N <match_type>:<value>] -> <upstream> via <proxy|direct> [ECS:<subnet|none>] => <ip>(<country>), ...
 <name> <TYPE> [default] -> <upstream> via direct [ECS:none] => ...
+<name> <TYPE> [rule#N ...] -> <fallback> via <proxy|direct> (overflow from <upstream>) [ECS:...] => ...
 <name> <TYPE> [CACHE] => ...
 ```
 

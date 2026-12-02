@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::path::Path;
 
 /// Root configuration structure
@@ -349,6 +351,10 @@ pub enum UpstreamConfig {
         /// EDNS client IP mode
         #[serde(default)]
         edns_client_ip: EdnsClientIp,
+        /// Rate limit: the most queries per second sent through one egress IP
+        max_qps: Option<NonZeroU32>,
+        /// Upstream that takes the queries over the rate limit
+        fallback: Option<String>,
     },
     /// DNS over TLS
     Dot {
@@ -361,6 +367,10 @@ pub enum UpstreamConfig {
         /// EDNS client IP mode
         #[serde(default)]
         edns_client_ip: EdnsClientIp,
+        /// Rate limit: the most queries per second sent through one egress IP
+        max_qps: Option<NonZeroU32>,
+        /// Upstream that takes the queries over the rate limit
+        fallback: Option<String>,
     },
 }
 
@@ -376,6 +386,20 @@ impl UpstreamConfig {
         match self {
             UpstreamConfig::Doh { proxy, .. } => proxy.as_ref(),
             UpstreamConfig::Dot { proxy, .. } => proxy.as_ref(),
+        }
+    }
+
+    pub fn max_qps(&self) -> Option<NonZeroU32> {
+        match self {
+            UpstreamConfig::Doh { max_qps, .. } => *max_qps,
+            UpstreamConfig::Dot { max_qps, .. } => *max_qps,
+        }
+    }
+
+    pub fn fallback(&self) -> Option<&String> {
+        match self {
+            UpstreamConfig::Doh { fallback, .. } => fallback.as_ref(),
+            UpstreamConfig::Dot { fallback, .. } => fallback.as_ref(),
         }
     }
 }
@@ -616,6 +640,8 @@ impl Config {
             }
         }
 
+        self.validate_fallbacks()?;
+
         if let Some(web) = &self.web {
             web.validate()?;
         }
@@ -648,6 +674,46 @@ impl Config {
             }
         }
 
+        Ok(())
+    }
+
+    /// Check each upstream's `fallback`: it names an existing upstream, needs a `max_qps`
+    /// to ever be used, and following fallbacks never comes back to an upstream already seen.
+    fn validate_fallbacks(&self) -> Result<()> {
+        for (name, upstream) in &self.upstreams {
+            let Some(fallback) = upstream.fallback() else {
+                continue;
+            };
+            if !self.upstreams.contains_key(fallback) {
+                anyhow::bail!(
+                    "Upstream '{}' has unknown fallback '{}'. Available: {:?}",
+                    name,
+                    fallback,
+                    self.upstreams.keys().collect::<Vec<_>>()
+                );
+            }
+            if upstream.max_qps().is_none() {
+                anyhow::bail!(
+                    "Upstream '{}' has a fallback but no max_qps, so the fallback is never used",
+                    name
+                );
+            }
+            let mut seen = HashSet::from([name.as_str()]);
+            let mut next = Some(fallback);
+            while let Some(current) = next {
+                if !seen.insert(current.as_str()) {
+                    anyhow::bail!(
+                        "Upstream '{}' has a fallback chain that loops back to '{}'",
+                        name,
+                        current
+                    );
+                }
+                next = self
+                    .upstreams
+                    .get(current)
+                    .and_then(UpstreamConfig::fallback);
+            }
+        }
         Ok(())
     }
 
@@ -1018,5 +1084,82 @@ upstream = "alidns"
             assert!(err.contains("retention_days"), "{err}");
         }
         assert!(parse_with_web("[web]\nretention_days = 90").is_ok());
+    }
+
+    /// Three upstreams a, b, and c with the given extra lines each.
+    fn parse_with_limits(a: &str, b: &str, c: &str) -> Result<Config> {
+        Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:53"
+
+[geoip]
+path = "/path/to/db.mmdb"
+
+[upstreams.a]
+type = "doh"
+url = "https://223.5.5.5/dns-query"
+{a}
+
+[upstreams.b]
+type = "dot"
+server = "1.12.12.12:853"
+hostname = "dot.pub"
+{b}
+
+[upstreams.c]
+type = "doh"
+url = "https://1.1.1.1/dns-query"
+{c}
+
+[default]
+upstream = "a"
+"#
+        ))
+    }
+
+    #[test]
+    fn rate_limit_and_fallback_parse_on_doh_and_dot() {
+        let config = parse_with_limits(
+            "max_qps = 20\nfallback = \"b\"",
+            "max_qps = 15\nfallback = \"c\"",
+            "",
+        )
+        .unwrap();
+        let limits = |name: &str| {
+            let upstream = &config.upstreams[name];
+            (
+                upstream.max_qps().map(NonZeroU32::get),
+                upstream.fallback().cloned(),
+            )
+        };
+        assert_eq!(limits("a"), (Some(20), Some("b".to_string())));
+        assert_eq!(limits("b"), (Some(15), Some("c".to_string())));
+        assert_eq!(limits("c"), (None, None));
+    }
+
+    #[test]
+    fn bad_rate_limit_or_fallback_is_rejected() {
+        let cases = [
+            ("max_qps = 0", "", "", "nonzero"),
+            (
+                "max_qps = 5\nfallback = \"nope\"",
+                "",
+                "",
+                "unknown fallback 'nope'",
+            ),
+            ("fallback = \"b\"", "", "", "no max_qps"),
+            ("max_qps = 5\nfallback = \"a\"", "", "", "loops back to 'a'"),
+            (
+                "max_qps = 5\nfallback = \"b\"",
+                "max_qps = 5\nfallback = \"c\"",
+                "max_qps = 5\nfallback = \"a\"",
+                "loops back to",
+            ),
+        ];
+        for (a, b, c, expected) in cases {
+            let err = format!("{:#}", parse_with_limits(a, b, c).unwrap_err());
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
     }
 }

@@ -428,9 +428,13 @@ impl From<LogEntry> for Row {
                     _ => "default".to_string(),
                 }),
                 Some(format!(
-                    "{} via {}",
+                    "{} via {}{}",
                     route.upstream,
-                    route.proxy.as_deref().unwrap_or("direct")
+                    route.proxy.as_deref().unwrap_or("direct"),
+                    match &route.overflow_from {
+                        Some(from) => format!(" · overflow from {from}"),
+                        None => String::new(),
+                    }
                 )),
                 route.ecs,
             ),

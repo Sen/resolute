@@ -10,7 +10,8 @@
 #                              BROKEN=1 adds a last rule sending broken.test to an upstream that refuses connections;
 #                              GEOCHECK=1 adds [default.geoip_check]: country CN, upstream cloudflare;
 #                              STALL=1 adds a last rule sending stalled.test to a DoT upstream that accepts
-#                              connections and never replies)
+#                              connections and never replies;
+#                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
@@ -61,6 +62,11 @@ cmd_launch() {
   local port="${PORT:-15353}"
   local google_ecs="120.76.0.0/14"
   [[ "${ECS_LOCAL:-0}" == 1 ]] && google_ecs="local"
+  local cloudflare_limit="" google_limit=""
+  if [[ "${RATELIMIT:-0}" == 1 ]]; then
+    cloudflare_limit=$'max_qps = 2\nfallback = "google"'
+    google_limit="max_qps = 2"
+  fi
   local local_ip_line=""
   [[ -n "${LOCAL_IP:-}" ]] && local_ip_line="local_ip = \"$LOCAL_IP\""
   while port_busy "$port"; do port=$((port + 1)); done
@@ -113,11 +119,13 @@ url = "https://223.5.5.5/dns-query"
 [upstreams.cloudflare]
 type = "doh"
 url = "https://1.1.1.1/dns-query"
+$cloudflare_limit
 
 [upstreams.google]
 type = "doh"
 url = "https://8.8.8.8/dns-query"
 edns_client_ip = "$google_ecs"
+$google_limit
 
 [[rules]]
 domain = ["example.com"]

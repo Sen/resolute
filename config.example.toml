@@ -131,6 +131,11 @@ type = "doh"
 url = "https://223.5.5.5/dns-query"
 # No proxy = direct connection
 edns_client_ip = "local"            # Use local IP for domestic queries
+# AliDNS throttles one IP above about 20 queries per second; stay below it.
+# Queries over max_qps go to the fallback upstream, with its own proxy, ECS, and max_qps.
+# Without max_qps an upstream has no limit; a fallback needs max_qps.
+max_qps = 15
+fallback = "dnspod"
 
 # Tencent DNS (China) - direct connection
 # A direct upstream is written as an IP: a hostname such as doh.pub would be looked up

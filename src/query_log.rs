@@ -5,7 +5,7 @@
 //! the records are dropped and counted instead.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,6 +53,10 @@ pub struct RouteRecord {
     pub upstream: String,
     pub proxy: Option<String>,
     pub ecs: Option<String>,
+    /// The upstream the rule chose, when its rate limit sent the query to `upstream` instead
+    pub overflow_from: Option<String>,
+    /// No upstream was asked: every rate limit on `upstream`'s fallback chain was used up
+    pub rate_limited: bool,
 }
 
 pub fn now_ms() -> i64 {
@@ -158,18 +162,21 @@ fn run_writer(
 }
 
 fn open_for_writing(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)
+    let mut conn = Connection::open(path)
         .with_context(|| format!("Failed to open query log database {:?}", path))?;
     // Wait for another writer (a second instance, the sqlite3 CLI) instead of dropping the batch
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    create_schema(&conn).with_context(|| format!("Failed to set up query log {:?}", path))?;
+    create_schema(&mut conn).with_context(|| format!("Failed to set up query log {:?}", path))?;
     Ok(conn)
 }
 
-fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+/// Create the table, or add the columns an older log lacks. One IMMEDIATE transaction, so
+/// two instances opening the same old log cannot both see a column missing and both add it.
+fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS queries (
             id INTEGER PRIMARY KEY,
             time_ms INTEGER NOT NULL,
@@ -185,10 +192,31 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
             rcode TEXT NOT NULL,
             answers TEXT NOT NULL,
             error TEXT,
-            duration_ms INTEGER NOT NULL
+            duration_ms INTEGER NOT NULL,
+            overflow_from TEXT,
+            rate_limited INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);",
-    )
+    )?;
+    // A log created before rate limits lacks their columns
+    add_missing_column(&tx, "overflow_from", "TEXT")?;
+    add_missing_column(&tx, "rate_limited", "INTEGER NOT NULL DEFAULT 0")?;
+    tx.commit()
+}
+
+fn add_missing_column(conn: &Connection, name: &str, definition: &str) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('queries') WHERE name = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE queries ADD COLUMN {name} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()> {
@@ -196,8 +224,9 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index, matched,
-                upstream, proxy, ecs, rcode, answers, error, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
+                rate_limited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
         for r in records {
             let route = r.route.as_ref();
@@ -216,6 +245,8 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
                 r.answers,
                 r.error,
                 r.duration_ms,
+                route.and_then(|x| x.overflow_from.as_deref()),
+                route.is_some_and(|x| x.rate_limited),
             ])?;
         }
     }
@@ -305,7 +336,7 @@ const FAILED: &str = "ServFail";
 pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     let (total, cached, failed, avg_upstream_ms) = conn.query_row(
         "SELECT count(*), coalesce(sum(cached), 0), coalesce(sum(rcode = ?2), 0),
-            avg(CASE WHEN cached = 0 THEN duration_ms END)
+            avg(CASE WHEN cached = 0 AND rate_limited = 0 THEN duration_ms END)
          FROM queries WHERE time_ms >= ?1",
         params![since_ms, FAILED],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -313,7 +344,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
 
     let hourly = collect(
         conn,
-        "SELECT time_ms / ?2 * ?2 AS hour, sum(cached), sum(1 - cached)
+        "SELECT time_ms / ?2 * ?2 AS hour, sum(cached), sum(cached = 0 AND rate_limited = 0)
          FROM queries WHERE time_ms >= ?1 GROUP BY hour ORDER BY hour",
         params![since_ms, HOUR_MS],
         |row| {
@@ -355,7 +386,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     let upstreams = collect(
         conn,
         "SELECT upstream, proxy, count(*) AS n, avg(duration_ms) FROM queries
-         WHERE time_ms >= ?1 AND cached = 0
+         WHERE time_ms >= ?1 AND cached = 0 AND rate_limited = 0
          GROUP BY upstream, proxy ORDER BY n DESC, upstream LIMIT ?2",
         params![since_ms, TOP_N],
         |row| {
@@ -369,7 +400,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     )?;
     let rules = collect(
         conn,
-        "SELECT rule_index, max(upstream), count(*) AS n FROM queries
+        "SELECT rule_index, max(coalesce(overflow_from, upstream)), count(*) AS n FROM queries
          WHERE time_ms >= ?1 AND cached = 0
          GROUP BY rule_index ORDER BY n DESC, rule_index LIMIT ?2",
         params![since_ms, TOP_N],
@@ -433,7 +464,8 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
     };
     let sql = format!(
         "SELECT id, time_ms, client, name, query_type, cached, rule_index, matched,
-            upstream, proxy, ecs, rcode, answers, error, duration_ms
+            upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
+            rate_limited
          FROM queries
          WHERE id < ?1 AND {status}
            AND (?2 = '' OR instr(name, ?2) > 0 OR instr(client, ?2) > 0)
@@ -463,6 +495,8 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     upstream: row.get(8)?,
                     proxy: row.get(9)?,
                     ecs: row.get(10)?,
+                    overflow_from: row.get(15)?,
+                    rate_limited: row.get(16)?,
                 })
             };
             Ok(LogEntry {
@@ -516,6 +550,8 @@ pub(crate) mod tests {
                 upstream: "alidns".to_string(),
                 proxy: None,
                 ecs: Some("203.0.113.10".to_string()),
+                overflow_from: None,
+                rate_limited: false,
             }),
             rcode: "NoError".to_string(),
             answers: "1.2.3.4(CN)".to_string(),
@@ -530,6 +566,21 @@ pub(crate) mod tests {
         r
     }
 
+    fn overflowed(mut r: QueryRecord) -> QueryRecord {
+        let route = r.route.as_mut().unwrap();
+        route.overflow_from = Some(route.upstream.clone());
+        route.upstream = "dnspod".to_string();
+        r
+    }
+
+    fn rate_limited(r: QueryRecord) -> QueryRecord {
+        let mut r = failed(r);
+        r.error = Some("rate limit used up".to_string());
+        r.duration_ms = 0;
+        r.route.as_mut().unwrap().rate_limited = true;
+        r
+    }
+
     fn failed(mut r: QueryRecord) -> QueryRecord {
         r.rcode = "ServFail".to_string();
         r.answers = String::new();
@@ -539,7 +590,7 @@ pub(crate) mod tests {
 
     pub(crate) fn db(records: &[QueryRecord]) -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
-        create_schema(&conn).unwrap();
+        create_schema(&mut conn).unwrap();
         insert(&mut conn, records).unwrap();
         conn
     }
@@ -568,6 +619,8 @@ pub(crate) mod tests {
             record("a.cn", "192.168.1.5", 1_000),
             cached(record("b.cn", "::1", 2_000)),
             failed(record("c.cn", "192.168.1.6", 3_000)),
+            overflowed(record("d.cn", "192.168.1.7", 4_000)),
+            rate_limited(record("e.cn", "192.168.1.8", 5_000)),
         ];
         let conn = db(&records);
         let found: Vec<_> = search(
@@ -587,6 +640,34 @@ pub(crate) mod tests {
         .rev()
         .collect();
         assert_eq!(found, records);
+    }
+
+    #[test]
+    fn schema_adds_rate_limit_columns_to_a_log_created_before_them() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE queries (
+                id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, client TEXT NOT NULL,
+                name TEXT NOT NULL, query_type TEXT NOT NULL, cached INTEGER NOT NULL,
+                rule_index INTEGER, matched TEXT, upstream TEXT, proxy TEXT, ecs TEXT,
+                rcode TEXT NOT NULL, answers TEXT NOT NULL, error TEXT,
+                duration_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        create_schema(&mut conn).unwrap();
+        create_schema(&mut conn).unwrap();
+        let written = rate_limited(overflowed(record("a.cn", "192.168.1.5", 1)));
+        insert(&mut conn, std::slice::from_ref(&written)).unwrap();
+        assert_eq!(page(&conn, "", Status::All, None), ["a.cn"]);
+        let columns: (Option<String>, bool) = conn
+            .query_row(
+                "SELECT overflow_from, rate_limited FROM queries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(columns, (Some("alidns".to_string()), true));
     }
 
     #[test]
@@ -740,6 +821,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dashboard_leaves_rate_limited_queries_out_of_upstream_stats_and_labels_rules_by_their_upstream()
+     {
+        let conn = db(&[
+            record("a.cn", "10.0.0.1", 0),
+            overflowed(record("b.cn", "10.0.0.1", 1)),
+            rate_limited(record("c.cn", "10.0.0.1", 2)),
+        ]);
+
+        let d = dashboard(&conn, 0).unwrap();
+
+        assert_eq!((d.total, d.failed), (3, 1));
+        assert_eq!(d.avg_upstream_ms, Some(40.0));
+        assert_eq!(d.hourly[0].upstream, 2);
+        let upstreams: Vec<_> = d
+            .upstreams
+            .iter()
+            .map(|u| (u.upstream.as_str(), u.count))
+            .collect();
+        assert_eq!(upstreams, [("alidns", 1), ("dnspod", 1)]);
+        assert_eq!(
+            d.rules,
+            [RuleStat {
+                rule_index: Some(1),
+                upstream: "alidns".into(),
+                count: 3
+            }]
+        );
+    }
+
+    #[test]
     fn dashboard_of_an_empty_log_has_no_average() {
         let d = dashboard(&db(&[]), 0).unwrap();
         assert_eq!((d.total, d.avg_upstream_ms), (0, None));
@@ -766,6 +877,45 @@ pub(crate) mod tests {
         log.record(record("first.test", "10.0.0.1", 1));
         log.record(record("second.test", "10.0.0.1", 2));
         assert_ne!(log.drops.last_report_secs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn two_writers_upgrading_one_old_log_at_once_both_start() {
+        let dir = std::env::temp_dir().join(format!("resolute-qlog-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for attempt in 0..20 {
+            let path = dir.join(format!("old-{attempt}.sqlite"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    // Like a log an earlier version wrote: already WAL, no rate limit columns
+                    "PRAGMA journal_mode = WAL;
+                    CREATE TABLE queries (
+                        id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, client TEXT NOT NULL,
+                        name TEXT NOT NULL, query_type TEXT NOT NULL, cached INTEGER NOT NULL,
+                        rule_index INTEGER, matched TEXT, upstream TEXT, proxy TEXT, ecs TEXT,
+                        rcode TEXT NOT NULL, answers TEXT NOT NULL, error TEXT,
+                        duration_ms INTEGER NOT NULL
+                    );",
+                )
+                .unwrap();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, start) = (path.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        open_for_writing(&path)
+                            .map(|_| ())
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            for writer in writers {
+                assert_eq!(writer.join().unwrap(), Ok(()), "attempt {attempt}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

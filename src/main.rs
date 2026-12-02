@@ -14,6 +14,7 @@ mod domain_list;
 mod edns;
 mod geoip;
 mod query_log;
+mod rate_limit;
 mod router;
 mod server;
 mod upstream;

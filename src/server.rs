@@ -290,7 +290,7 @@ fn encode(message: &Message) -> Option<Vec<u8>> {
 }
 
 /// An error reply to `request` that echoes its ID, opcode, question, and RD flag.
-fn error_response(request: &Message, rcode: ResponseCode) -> Message {
+pub(crate) fn error_response(request: &Message, rcode: ResponseCode) -> Message {
     let mut response = Message::error_msg(request.id(), request.op_code(), rcode);
     response.set_recursion_desired(request.recursion_desired());
     response.set_recursion_available(true);
