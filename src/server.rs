@@ -5,11 +5,19 @@ use hickory_proto::op::{Header, Message, ResponseCode};
 use hickory_proto::serialize::binary::BinDecodable;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::router::Router;
+
+/// How long a TCP client may take to send its next query before the connection is closed.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP connections served at once per listen address; connections past it are closed.
+const MAX_TCP_CONNECTIONS: usize = 256;
 
 /// DNS Server that listens on UDP and TCP
 pub struct DnsServer {
@@ -87,12 +95,21 @@ impl DnsServer {
         let listener = TcpListener::bind(addr).await?;
         info!("TCP DNS server listening on {}", addr);
 
+        let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
         loop {
             match listener.accept().await {
                 Ok((stream, src)) => {
+                    let Ok(permit) = connections.clone().try_acquire_owned() else {
+                        debug!(
+                            "Refused TCP connection from {}: {} connections already open on {}",
+                            src, MAX_TCP_CONNECTIONS, addr
+                        );
+                        continue;
+                    };
                     let router = self.router.clone();
 
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = handle_tcp_connection(stream, src, &router).await {
                             warn!("Failed to handle TCP connection from {}: {}", src, e);
                         }
@@ -115,7 +132,7 @@ async fn handle_udp_query(
 ) -> Result<()> {
     debug!("Received UDP query from {} ({} bytes)", src, data.len());
 
-    let Some(response_bytes) = answer(data, async |request| {
+    let Some(response_bytes) = answer(data, Transport::Udp, async |request| {
         router.resolve(request, src.ip()).await
     })
     .await
@@ -140,29 +157,8 @@ async fn handle_tcp_connection(
 ) -> Result<()> {
     debug!("TCP connection from {}", src);
 
-    loop {
-        // Read the 2-byte length prefix
-        let mut len_buf = [0u8; 2];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                // Client closed connection
-                break;
-            }
-            Err(e) => return Err(e.into()),
-        }
-
-        let len = u16::from_be_bytes(len_buf) as usize;
-        if len == 0 {
-            warn!("Invalid DNS message length from {}: {}", src, len);
-            break;
-        }
-
-        // Read the DNS message
-        let mut data = vec![0u8; len];
-        stream.read_exact(&mut data).await?;
-
-        let Some(response_bytes) = answer(&data, async |request| {
+    while let Some(data) = read_tcp_query(&mut stream, src, TCP_IDLE_TIMEOUT).await? {
+        let Some(response_bytes) = answer(&data, Transport::Tcp, async |request| {
             router.resolve(request, src.ip()).await
         })
         .await
@@ -184,30 +180,107 @@ async fn handle_tcp_connection(
     Ok(())
 }
 
-/// Turn one DNS request packet into its reply packet, whatever the transport.
+/// Read the next length-prefixed query from a TCP client. Returns `None` when the
+/// connection should close: the client closed it, sent a zero length, or did not send a
+/// whole query within `idle_timeout`.
+async fn read_tcp_query(
+    stream: &mut (impl AsyncRead + Unpin),
+    src: SocketAddr,
+    idle_timeout: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let read = async {
+        let mut len_buf = [0u8; 2];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 {
+            warn!("Invalid DNS message length from {}: {}", src, len);
+            return Ok(None);
+        }
+        let mut data = vec![0u8; len];
+        stream.read_exact(&mut data).await?;
+        Ok(Some(data))
+    };
+    match tokio::time::timeout(idle_timeout, read).await {
+        Ok(result) => Ok(result?),
+        Err(_) => {
+            debug!("Closing idle TCP connection from {}", src);
+            Ok(None)
+        }
+    }
+}
+
+/// The transport a reply goes back over.
+#[derive(Clone, Copy)]
+enum Transport {
+    Udp,
+    Tcp,
+}
+
+impl Transport {
+    /// The largest reply `request`'s sender accepts. Over UDP that is its EDNS payload
+    /// size, or 512 bytes without EDNS (RFC 6891 treats sizes below 512 as 512).
+    fn reply_limit(self, request: &Message) -> usize {
+        match self {
+            Transport::Udp => request
+                .extensions()
+                .as_ref()
+                .map_or(512, |edns| edns.max_payload().max(512))
+                .into(),
+            Transport::Tcp => usize::from(u16::MAX),
+        }
+    }
+}
+
+/// Turn one DNS request packet into its reply packet for `transport`.
 /// A packet that does not parse gets FORMERR and a failed resolve gets SERVFAIL, so the
-/// client hears back instead of timing out. Returns `None` only when there is nothing to
-/// reply to (no readable header) or the reply cannot be serialized.
+/// client hears back instead of timing out. A reply larger than the client accepts over
+/// UDP is cut to its header and question with TC set, so the client retries over TCP.
+/// Returns `None` only when there is nothing to reply to (no readable header) or the
+/// reply cannot be serialized.
 async fn answer(
     data: &[u8],
+    transport: Transport,
     resolve: impl AsyncFnOnce(&Message) -> Result<Message>,
 ) -> Option<Vec<u8>> {
-    let response = match Message::from_bytes(data) {
-        Ok(request) => match resolve(&request).await {
-            Ok(response) => response,
-            Err(e) => {
-                warn!("Failed to resolve query: {:#}", e);
-                error_response(&request, ResponseCode::ServFail)
-            }
-        },
+    let request = match Message::from_bytes(data) {
+        Ok(request) => request,
         Err(e) => {
             warn!("Failed to parse DNS message: {}", e);
             let header = Header::from_bytes(data).ok()?;
-            Message::error_msg(header.id(), header.op_code(), ResponseCode::FormErr)
+            return encode(&Message::error_msg(
+                header.id(),
+                header.op_code(),
+                ResponseCode::FormErr,
+            ));
+        }
+    };
+    let response = match resolve(&request).await {
+        Ok(response) => response,
+        Err(e) => {
+            warn!("Failed to resolve query: {:#}", e);
+            error_response(&request, ResponseCode::ServFail)
         }
     };
 
-    match response.to_vec() {
+    let bytes = encode(&response)?;
+    let limit = transport.reply_limit(&request);
+    if bytes.len() <= limit {
+        return Some(bytes);
+    }
+    debug!(
+        "Truncating {}-byte reply to the client's {}-byte limit",
+        bytes.len(),
+        limit
+    );
+    encode(&response.truncate())
+}
+
+fn encode(message: &Message) -> Option<Vec<u8>> {
+    match message.to_vec() {
         Ok(bytes) => Some(bytes),
         Err(e) => {
             warn!("Failed to serialize DNS response: {}", e);
@@ -229,7 +302,8 @@ fn error_response(request: &Message, rcode: ResponseCode) -> Message {
 mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, Query};
-    use hickory_proto::rr::{Name, RecordType};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
     use std::str::FromStr;
 
     fn request_bytes() -> Vec<u8> {
@@ -243,7 +317,7 @@ mod tests {
     }
 
     async fn reply(data: &[u8], resolve: impl AsyncFnOnce(&Message) -> Result<Message>) -> Message {
-        Message::from_vec(&answer(data, resolve).await.unwrap()).unwrap()
+        Message::from_vec(&answer(data, Transport::Udp, resolve).await.unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -281,12 +355,107 @@ mod tests {
         assert_eq!(response.response_code(), ResponseCode::FormErr);
     }
 
+    /// A request for example.com A, with EDNS advertising `udp_size` when given.
+    fn request_with_edns(udp_size: Option<u16>) -> Vec<u8> {
+        let mut request = Message::from_vec(&request_bytes()).unwrap();
+        if let Some(size) = udp_size {
+            let mut edns = hickory_proto::op::Edns::new();
+            edns.set_max_payload(size);
+            request.set_edns(edns);
+        }
+        request.to_vec().unwrap()
+    }
+
+    /// A reply to `request` with 40 A records, about 660 bytes on the wire.
+    fn large_response(request: &Message) -> Message {
+        let mut response = request.clone();
+        response.set_message_type(MessageType::Response);
+        for i in 0..40 {
+            response.add_answer(Record::from_rdata(
+                request.queries()[0].name().clone(),
+                300,
+                RData::A(A::new(192, 0, 2, i)),
+            ));
+        }
+        response
+    }
+
+    async fn large_reply(request: Vec<u8>, transport: Transport) -> Vec<u8> {
+        answer(&request, transport, async |request: &Message| {
+            Ok(large_response(request))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_udp_reply_over_512_bytes_without_edns_is_truncated() {
+        let bytes = large_reply(request_with_edns(None), Transport::Udp).await;
+        assert!(bytes.len() <= 512, "{} bytes", bytes.len());
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(response.truncated());
+        assert_eq!(response.id(), 777);
+        assert!(response.answers().is_empty());
+        assert_eq!(response.queries()[0].name().to_string(), "example.com.");
+    }
+
+    #[tokio::test]
+    async fn test_udp_reply_within_the_edns_size_is_whole() {
+        let bytes = large_reply(request_with_edns(Some(1232)), Transport::Udp).await;
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(!response.truncated());
+        assert_eq!(response.answers().len(), 40);
+    }
+
+    #[tokio::test]
+    async fn test_udp_reply_over_the_edns_size_is_truncated() {
+        let bytes = large_reply(request_with_edns(Some(600)), Transport::Udp).await;
+        assert!(bytes.len() <= 600, "{} bytes", bytes.len());
+        assert!(Message::from_vec(&bytes).unwrap().truncated());
+    }
+
+    #[tokio::test]
+    async fn test_tcp_reply_is_never_truncated() {
+        let bytes = large_reply(request_with_edns(None), Transport::Tcp).await;
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(!response.truncated());
+        assert_eq!(response.answers().len(), 40);
+    }
+
+    const SRC: &str = "127.0.0.1:5353";
+    const IDLE: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn test_tcp_reads_a_length_prefixed_query() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&[0, 3, 1, 2, 3]).await.unwrap();
+        let query = read_tcp_query(&mut server, SRC.parse().unwrap(), IDLE).await;
+        assert_eq!(query.unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[tokio::test]
+    async fn test_tcp_client_that_sends_nothing_is_dropped_after_idle_timeout() {
+        let (_client, mut server) = tokio::io::duplex(64);
+        let query = read_tcp_query(&mut server, SRC.parse().unwrap(), IDLE).await;
+        assert_eq!(query.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_tcp_client_that_stalls_mid_query_is_dropped_after_idle_timeout() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&[0, 3, 1]).await.unwrap();
+        let query = read_tcp_query(&mut server, SRC.parse().unwrap(), IDLE).await;
+        assert_eq!(query.unwrap(), None);
+    }
+
     #[tokio::test]
     async fn test_packet_without_a_header_gets_no_reply() {
         assert!(
-            answer(&[0x03], async |_: &Message| anyhow::bail!("not called"))
-                .await
-                .is_none()
+            answer(&[0x03], Transport::Udp, async |_: &Message| anyhow::bail!(
+                "not called"
+            ))
+            .await
+            .is_none()
         );
     }
 }

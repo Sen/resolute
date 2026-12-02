@@ -7,7 +7,10 @@
 #                              LOCAL_IP=IP sets [default] local_ip;
 #                              WEB=1 adds a [web] section on the first free port from 18053, with the
 #                              query log in the run dir; WEB_USER/WEB_PASS turn on Basic Auth;
-#                              BROKEN=1 adds a last rule sending broken.test to an upstream that refuses connections)
+#                              BROKEN=1 adds a last rule sending broken.test to an upstream that refuses connections;
+#                              GEOCHECK=1 adds [default.geoip_check]: country CN, upstream cloudflare;
+#                              STALL=1 adds a last rule sending stalled.test to a DoT upstream that accepts
+#                              connections and never replies)
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
@@ -167,6 +170,40 @@ upstream = "broken"
 EOF
   fi
 
+  if [[ "${GEOCHECK:-0}" == 1 ]]; then
+    cat >> "$dir/config.toml" <<'EOF'
+
+# A default-route answer with no address in CN is asked again of cloudflare.
+[default.geoip_check]
+country = "CN"
+upstream = "cloudflare"
+EOF
+  fi
+
+  if [[ "${STALL:-0}" == 1 ]]; then
+    local stall_port=$((port + 1000))
+    while port_busy "$stall_port"; do stall_port=$((stall_port + 1)); done
+    # A tarpit: accept every TCP connection and hold it open without sending a byte.
+    python3 -c 'import socket, sys
+s = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+held = []
+while True:
+    held.append(s.accept()[0])' "$stall_port" > "$dir/evidence/stall.log" 2>&1 &
+    echo $! > "$dir/stall_pid"
+    cat >> "$dir/config.toml" <<EOF
+
+# Accepts TCP and never answers, so every query routed here stalls until the upstream times out.
+[upstreams.stalled]
+type = "dot"
+server = "127.0.0.1:$stall_port"
+hostname = "stalled.test"
+
+[[rules]]
+domain = ["stalled.test"]
+upstream = "stalled"
+EOF
+  fi
+
   "$BIN" -c "$dir/config.toml" > "$dir/evidence/server.log" 2>&1 &
   echo $! > "$dir/pid"
   ln -sfn "$dir" "$CURRENT"
@@ -264,6 +301,11 @@ cmd_stop() {
       for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
     fi
     rm -f "$dir/pid"
+  fi
+  if [[ -f "$dir/stall_pid" ]]; then
+    pid="$(cat "$dir/stall_pid")"
+    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -q python3; then kill "$pid"; fi
+    rm -f "$dir/stall_pid"
   fi
   if [[ -e "$CURRENT" && "$(cd "$CURRENT" && pwd -P)" == "$dir" ]]; then rm -f "$CURRENT"; fi
   if port_busy "$port"; then echo "WARN  :$port still in use by another process"; fi

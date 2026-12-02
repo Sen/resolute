@@ -133,9 +133,11 @@ url = "https://223.5.5.5/dns-query"
 edns_client_ip = "local"            # Use local IP for domestic queries
 
 # Tencent DNS (China) - direct connection
+# A direct upstream is written as an IP: a hostname such as doh.pub would be looked up
+# through the system resolver, which loops back if that resolver is Resolute itself.
 [upstreams.dnspod]
 type = "doh"
-url = "https://doh.pub/dns-query"
+url = "https://1.12.12.12/dns-query"
 edns_client_ip = "local"
 
 # ============================================================================
@@ -229,3 +231,10 @@ edns_client_ip = "local"
 # address such as 192.168.x.x does not help CDNs. Find yours with:
 #   dig +short TXT o-o.myaddr.l.google.com @ns1.google.com
 # local_ip = "203.0.113.10"
+
+# GeoIP check (optional): when a query that matched no rule gets A/AAAA answers
+# from the default upstream and none of them is in `country`, ask `upstream`
+# instead and return its answer. `upstream` uses its own proxy and EDNS mode.
+# [default.geoip_check]
+# country = "CN"
+# upstream = "cloudflare"

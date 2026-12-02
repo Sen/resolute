@@ -24,6 +24,8 @@ ECS_LOCAL=1 LOCAL_IP=120.76.1.1 $V launch  # google upstream uses "local" ECS (s
 WEB=1 $V launch      # add [web]: dashboard + query log on a free port from 18053 (see features/web.md)
 WEB=1 WEB_USER=admin WEB_PASS=s3cret $V launch  # ...with Basic Auth
 WEB=1 BROKEN=1 $V launch  # also add a last rule sending broken.test to an unreachable upstream
+GEOCHECK=1 $V launch # add [default.geoip_check]: default answers with no CN address are asked again of cloudflare
+STALL=1 $V launch    # add a last rule sending stalled.test to a DoT upstream that never replies
 ```
 
 What it does:
@@ -46,6 +48,7 @@ The generated config's rules, which every feature file refers to:
 | 4 | `domain_list_file` with `domain:example.org` and `full:www.example.net` | `cloudflare` |
 | 5 | only with `DOT=1`: `domain = ["one.one.one.one"]` | `cloudflare_dot` (DoT 1.1.1.1:853) |
 | last, only with `BROKEN=1` | `domain = ["broken.test"]` | `broken` (DoH `127.0.0.1:1`, always refused) |
+| last, only with `STALL=1` | `domain = ["stalled.test"]` | `stalled` (DoT to a local tarpit that accepts TCP and never sends a byte; `stop` kills it) |
 | default | anything else | `alidns` |
 
 ## Doctor

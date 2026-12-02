@@ -5,15 +5,35 @@ use async_trait::async_trait;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
 use rustls::pki_types::ServerName;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, trace, warn};
 
 use super::UpstreamClient;
 use crate::config::ProxyConfig;
+
+/// Time a whole DoT query may take (connect, handshakes, and the reply), like DoH's limit.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Most idle connections kept open per upstream for later queries.
+const MAX_IDLE_CONNECTIONS: usize = 4;
+
+/// An idle connection older than this is closed instead of reused. Servers close idle DoT
+/// connections, and a connection silently dropped on the way would stall the query.
+const MAX_IDLE_TIME: Duration = Duration::from_secs(30);
+
+type TlsConnection = TlsStream<Box<dyn AsyncReadWrite + Unpin + Send>>;
+
+/// A connection waiting for its next query, and when it last finished one.
+struct IdleConnection {
+    stream: TlsConnection,
+    since: Instant,
+}
 
 /// DNS over TLS client
 pub struct DotClient {
@@ -22,6 +42,8 @@ pub struct DotClient {
     hostname: String,
     tls_connector: TlsConnector,
     socks5_proxy: Option<String>,
+    timeout: Duration,
+    idle: Mutex<Vec<IdleConnection>>,
 }
 
 impl DotClient {
@@ -51,7 +73,11 @@ impl DotClient {
         // Only SOCKS5 proxy is supported for DOT (TCP connections)
         let socks5_proxy = if let Some(proxy_config) = proxy {
             if proxy_config.url.starts_with("socks5://") {
-                let addr = proxy_config.url.strip_prefix("socks5://").unwrap().to_string();
+                let addr = proxy_config
+                    .url
+                    .strip_prefix("socks5://")
+                    .unwrap()
+                    .to_string();
                 debug!("DOT client '{}' using SOCKS5 proxy: {}", name, addr);
                 Some(addr)
             } else {
@@ -71,6 +97,8 @@ impl DotClient {
             hostname,
             tls_connector,
             socks5_proxy,
+            timeout: QUERY_TIMEOUT,
+            idle: Mutex::new(Vec::new()),
         })
     }
 
@@ -78,7 +106,10 @@ impl DotClient {
     async fn connect(&self) -> Result<Box<dyn AsyncReadWrite + Unpin + Send>> {
         if let Some(ref proxy_addr) = self.socks5_proxy {
             // Connect through SOCKS5 proxy
-            trace!("Connecting to DOT server {} via SOCKS5 proxy {}", self.server, proxy_addr);
+            trace!(
+                "Connecting to DOT server {} via SOCKS5 proxy {}",
+                self.server, proxy_addr
+            );
             let stream = Socks5Stream::connect(proxy_addr.as_str(), self.server.as_str())
                 .await
                 .with_context(|| {
@@ -98,48 +129,78 @@ impl DotClient {
         }
     }
 
-    /// Send a DNS query over TLS
-    async fn send_query(&self, message: &Message) -> Result<Message> {
-        // Connect to server (directly or via proxy)
+    /// Open a new TLS connection to the server.
+    async fn open(&self) -> Result<TlsConnection> {
         let tcp_stream = self.connect().await?;
-
-        // Perform TLS handshake
         let server_name = ServerName::try_from(self.hostname.clone())
             .map_err(|_| anyhow::anyhow!("Invalid server name: {}", self.hostname))?;
-
-        let mut tls_stream = self
-            .tls_connector
+        self.tls_connector
             .connect(server_name, tcp_stream)
             .await
-            .context("TLS handshake failed")?;
-
-        // Serialize DNS message
-        let wire_format = message.to_vec()?;
-        let len = wire_format.len() as u16;
-
-        // Send length-prefixed message
-        tls_stream.write_all(&len.to_be_bytes()).await?;
-        tls_stream.write_all(&wire_format).await?;
-        tls_stream.flush().await?;
-
-        trace!("Sent DOT query ({} bytes)", wire_format.len());
-
-        // Read response length
-        let mut len_buf = [0u8; 2];
-        tls_stream.read_exact(&mut len_buf).await?;
-        let response_len = u16::from_be_bytes(len_buf) as usize;
-
-        // Read response
-        let mut response_buf = vec![0u8; response_len];
-        tls_stream.read_exact(&mut response_buf).await?;
-
-        trace!("Received DOT response ({} bytes)", response_len);
-
-        // Parse response
-        let response = Message::from_bytes(&response_buf).context("Failed to parse DOT response")?;
-
-        Ok(response)
+            .context("TLS handshake failed")
     }
+
+    /// The most recently used idle connection that is not too old, if any.
+    fn take_idle(&self) -> Option<TlsConnection> {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|connection| connection.since.elapsed() < MAX_IDLE_TIME);
+        idle.pop().map(|connection| connection.stream)
+    }
+
+    /// Keep a connection that just finished a query for the next one.
+    fn put_idle(&self, stream: TlsConnection) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < MAX_IDLE_CONNECTIONS {
+            idle.push(IdleConnection {
+                stream,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// Send a DNS query over an idle connection, or a new one. The server may have closed
+    /// the idle connection, so a failure there is retried once on a new connection.
+    async fn send_query(&self, message: &Message) -> Result<Message> {
+        let wire_format = message.to_vec()?;
+
+        if let Some(mut stream) = self.take_idle() {
+            match exchange(&mut stream, &wire_format).await {
+                Ok(reply) => {
+                    self.put_idle(stream);
+                    return parse_reply(&reply);
+                }
+                Err(e) => debug!(
+                    "[{}] Reused DOT connection failed, retrying on a new one: {}",
+                    self.name, e
+                ),
+            }
+        }
+
+        let mut stream = self.open().await?;
+        let reply = exchange(&mut stream, &wire_format).await?;
+        self.put_idle(stream);
+        parse_reply(&reply)
+    }
+}
+
+/// Send one length-prefixed query on `stream` and read the length-prefixed reply.
+async fn exchange(stream: &mut TlsConnection, query: &[u8]) -> std::io::Result<Vec<u8>> {
+    let len = query.len() as u16;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(query).await?;
+    stream.flush().await?;
+    trace!("Sent DOT query ({} bytes)", query.len());
+
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let mut reply = vec![0u8; u16::from_be_bytes(len_buf).into()];
+    stream.read_exact(&mut reply).await?;
+    trace!("Received DOT response ({} bytes)", reply.len());
+    Ok(reply)
+}
+
+fn parse_reply(reply: &[u8]) -> Result<Message> {
+    Message::from_bytes(reply).context("Failed to parse DOT response")
 }
 
 /// Trait alias for async read + write
@@ -155,7 +216,14 @@ impl UpstreamClient for DotClient {
             message.queries().first().map(|q| q.name().to_string())
         );
 
-        self.send_query(&message).await
+        tokio::time::timeout(self.timeout, self.send_query(&message))
+            .await
+            .with_context(|| {
+                format!(
+                    "DOT query to {} timed out after {:?}",
+                    self.server, self.timeout
+                )
+            })?
     }
 
     fn name(&self) -> &str {
@@ -168,6 +236,9 @@ mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn create_test_query(domain: &str) -> Message {
         let mut message = Message::new();
@@ -193,6 +264,126 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A local DoT server for `dot.test` that answers every query with an empty reply.
+    /// With `close_after_reply`, it closes each connection after one reply, the way a
+    /// server drops an idle connection. Returns its address and a count of accepted
+    /// connections.
+    async fn local_dot_server(close_after_reply: bool) -> (String, Arc<AtomicUsize>) {
+        let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/dot.crt")).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/dot.key")).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    loop {
+                        let mut len = [0u8; 2];
+                        if tls.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut query = vec![0u8; u16::from_be_bytes(len).into()];
+                        tls.read_exact(&mut query).await.unwrap();
+                        let mut reply = Message::from_vec(&query).unwrap();
+                        reply.set_message_type(MessageType::Response);
+                        let reply = reply.to_vec().unwrap();
+                        tls.write_all(&(reply.len() as u16).to_be_bytes())
+                            .await
+                            .unwrap();
+                        tls.write_all(&reply).await.unwrap();
+                        if close_after_reply {
+                            tls.shutdown().await.unwrap();
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// A client for the local server, trusting its test CA.
+    fn local_client(server: String) -> DotClient {
+        let mut client =
+            DotClient::new("local".to_string(), server, "dot.test".to_string()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(include_bytes!("testdata/ca.crt")).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.tls_connector = TlsConnector::from(Arc::new(config));
+        client
+    }
+
+    #[tokio::test]
+    async fn sequential_queries_reuse_one_connection() {
+        let (server, accepted) = local_dot_server(false).await;
+        let client = local_client(server);
+
+        for domain in ["a.example.com", "b.example.com", "c.example.com"] {
+            let response = client.query(create_test_query(domain)).await.unwrap();
+            assert_eq!(
+                response.queries()[0].name().to_string(),
+                format!("{domain}.")
+            );
+        }
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn query_on_a_connection_the_server_closed_retries_on_a_new_one() {
+        let (server, accepted) = local_dot_server(true).await;
+        let client = local_client(server);
+
+        client
+            .query(create_test_query("a.example.com"))
+            .await
+            .unwrap();
+        let response = client
+            .query(create_test_query("b.example.com"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.queries()[0].name().to_string(), "b.example.com.");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn query_times_out_when_the_server_never_replies() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap().to_string();
+        // Accept connections and hold them open without ever answering the TLS handshake.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let mut client =
+            DotClient::new("stalled".to_string(), server, "stalled.test".to_string()).unwrap();
+        client.timeout = Duration::from_millis(200);
+
+        let error = client
+            .query(create_test_query("example.com"))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("timed out"), "{error:#}");
     }
 
     #[tokio::test]

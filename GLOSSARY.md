@@ -34,3 +34,19 @@ _Avoid_: history, stats database
 **Dashboard**:
 Totals and rankings computed from the query log over a time range; it keeps no data of its own.
 _Avoid_: statistics, stats page
+
+**GeoIP check**:
+Asking a second upstream when a query that matched no rule gets A/AAAA answers from the default upstream and none of them is in the expected country. The second answer is the one returned.
+_Avoid_: fallback (that word belongs to the rate limit), GeoIP routing
+
+**Rate limit**:
+The most queries per second Resolute sends to one upstream through one egress IP. Only queries actually sent count; cache answers do not.
+_Avoid_: quota, QPS cap
+
+**Fallback upstream**:
+The upstream a query goes to instead when its upstream's rate limit is used up. It uses its own proxy, ECS mode, and rate limit, and it is never used because an upstream failed.
+_Avoid_: backup upstream, secondary
+
+**Overflow**:
+Sending a query to a fallback upstream because the chosen upstream's rate limit is used up. When every upstream along the fallback chain is full, the query gets SERVFAIL.
+_Avoid_: failover, spillover

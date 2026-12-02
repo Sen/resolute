@@ -31,7 +31,10 @@ pub struct Config {
 pub struct ServerConfig {
     /// Addresses to listen on (e.g., ["127.0.0.1:53", "[::1]:53"])
     /// Can be a single address string or an array of addresses
-    #[serde(default = "default_listen", deserialize_with = "deserialize_listen_addrs")]
+    #[serde(
+        default = "default_listen",
+        deserialize_with = "deserialize_listen_addrs"
+    )]
     pub listen: Vec<SocketAddr>,
     /// Log level (trace, debug, info, warn, error)
     #[serde(default = "default_log_level")]
@@ -43,7 +46,9 @@ fn default_listen() -> Vec<SocketAddr> {
 }
 
 /// Deserialize listen addresses from either a single string or an array
-fn deserialize_listen_addrs<'de, D>(deserializer: D) -> std::result::Result<Vec<SocketAddr>, D::Error>
+fn deserialize_listen_addrs<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<SocketAddr>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -407,10 +412,12 @@ impl<'de> Deserialize<'de> for EdnsSubnet {
 
         // Try to parse as CIDR (e.g., "120.76.0.0/14")
         if let Some((ip_str, prefix_str)) = s.split_once('/') {
-            let ip: IpAddr = ip_str.parse()
-                .map_err(|e| serde::de::Error::custom(format!("Invalid IP address '{}': {}", ip_str, e)))?;
-            let prefix_len: u8 = prefix_str.parse()
-                .map_err(|e| serde::de::Error::custom(format!("Invalid prefix length '{}': {}", prefix_str, e)))?;
+            let ip: IpAddr = ip_str.parse().map_err(|e| {
+                serde::de::Error::custom(format!("Invalid IP address '{}': {}", ip_str, e))
+            })?;
+            let prefix_len: u8 = prefix_str.parse().map_err(|e| {
+                serde::de::Error::custom(format!("Invalid prefix length '{}': {}", prefix_str, e))
+            })?;
 
             // Validate prefix length
             let max_prefix = match ip {
@@ -424,12 +431,19 @@ impl<'de> Deserialize<'de> for EdnsSubnet {
                 )));
             }
 
-            Ok(EdnsSubnet { ip, prefix_len: Some(prefix_len) })
+            Ok(EdnsSubnet {
+                ip,
+                prefix_len: Some(prefix_len),
+            })
         } else {
             // Parse as plain IP address
-            let ip: IpAddr = s.parse()
-                .map_err(|e| serde::de::Error::custom(format!("Invalid IP address '{}': {}", s, e)))?;
-            Ok(EdnsSubnet { ip, prefix_len: None })
+            let ip: IpAddr = s.parse().map_err(|e| {
+                serde::de::Error::custom(format!("Invalid IP address '{}': {}", s, e))
+            })?;
+            Ok(EdnsSubnet {
+                ip,
+                prefix_len: None,
+            })
         }
     }
 }
@@ -473,6 +487,19 @@ pub struct DefaultConfig {
     pub edns_client_ip: EdnsClientIp,
     /// Public (egress) IP of the direct connection, sent by the "local" EDNS mode (required when that mode is used)
     pub local_ip: Option<IpAddr>,
+    /// Ask another upstream when the default upstream's answer is outside a country
+    pub geoip_check: Option<GeoIpCheck>,
+}
+
+/// `[default.geoip_check]`: when the default upstream answers with A/AAAA addresses and
+/// none of them is in `country`, the query is asked again of `upstream`, and that answer is
+/// the one returned.
+#[derive(Debug, Deserialize)]
+pub struct GeoIpCheck {
+    /// Two-letter country code the answer's addresses should be in, such as "CN"
+    pub country: String,
+    /// Upstream asked instead, with its own proxy and EDNS mode
+    pub upstream: String,
 }
 
 impl Config {
@@ -497,7 +524,8 @@ impl Config {
 
         // Validate proxy URLs
         for (name, proxy) in &self.proxies {
-            proxy.parse_url()
+            proxy
+                .parse_url()
                 .with_context(|| format!("Invalid proxy '{}'", name))?;
         }
 
@@ -530,13 +558,25 @@ impl Config {
             );
         }
 
+        if let Some(check) = &self.default.geoip_check {
+            if check.country.len() != 2 || !check.country.chars().all(|c| c.is_ascii_alphabetic()) {
+                anyhow::bail!(
+                    "default.geoip_check.country '{}' must be a two-letter country code, such as \"CN\"",
+                    check.country
+                );
+            }
+            if !self.upstreams.contains_key(&check.upstream) {
+                anyhow::bail!(
+                    "default.geoip_check.upstream '{}' not found in upstreams",
+                    check.upstream
+                );
+            }
+        }
+
         // Check proxy reference in default config
         if let Some(ref proxy_name) = self.default.proxy {
             if !self.proxies.contains_key(proxy_name) {
-                anyhow::bail!(
-                    "Default proxy '{}' not found in proxies",
-                    proxy_name
-                );
+                anyhow::bail!("Default proxy '{}' not found in proxies", proxy_name);
             }
         }
 
@@ -612,15 +652,25 @@ impl Config {
     }
 
     /// Get the EDNS Client Subnet based on the mode
-    pub fn resolve_edns_subnet(&self, mode: &EdnsClientIp, proxy_name: Option<&str>) -> Option<EdnsSubnet> {
+    pub fn resolve_edns_subnet(
+        &self,
+        mode: &EdnsClientIp,
+        proxy_name: Option<&str>,
+    ) -> Option<EdnsSubnet> {
         match mode {
             EdnsClientIp::None => None,
-            EdnsClientIp::Local => self.default.local_ip.map(|ip| EdnsSubnet { ip, prefix_len: None }),
+            EdnsClientIp::Local => self.default.local_ip.map(|ip| EdnsSubnet {
+                ip,
+                prefix_len: None,
+            }),
             EdnsClientIp::Proxy => {
                 // Use the proxy's outbound IP
                 proxy_name
                     .and_then(|name| self.proxies.get(name))
-                    .map(|p| EdnsSubnet { ip: p.outbound_ip, prefix_len: None })
+                    .map(|p| EdnsSubnet {
+                        ip: p.outbound_ip,
+                        prefix_len: None,
+                    })
             }
             EdnsClientIp::Custom(subnet) => Some(subnet.clone()),
         }
@@ -713,14 +763,20 @@ local_ip = "203.0.113.10"
             outbound_ip: "1.2.3.4".parse().unwrap(),
             description: None,
         };
-        assert!(matches!(http_proxy.parse_url().unwrap(), ProxyType::Http(_)));
+        assert!(matches!(
+            http_proxy.parse_url().unwrap(),
+            ProxyType::Http(_)
+        ));
 
         let socks5_proxy = ProxyConfig {
             url: "socks5://127.0.0.1:1080".to_string(),
             outbound_ip: "1.2.3.4".parse().unwrap(),
             description: None,
         };
-        assert!(matches!(socks5_proxy.parse_url().unwrap(), ProxyType::Socks5(_)));
+        assert!(matches!(
+            socks5_proxy.parse_url().unwrap(),
+            ProxyType::Socks5(_)
+        ));
     }
 
     #[test]
@@ -872,6 +928,60 @@ upstream = "alidns"
 {web}
 "#
         ))
+    }
+
+    fn parse_with_geoip_check(check: &str) -> Result<Config> {
+        Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:53"
+
+[geoip]
+path = "/path/to/db.mmdb"
+
+[upstreams.alidns]
+type = "doh"
+url = "https://223.5.5.5/dns-query"
+
+[upstreams.cloudflare]
+type = "doh"
+url = "https://1.1.1.1/dns-query"
+
+[default]
+upstream = "alidns"
+
+[default.geoip_check]
+{check}
+"#
+        ))
+    }
+
+    #[test]
+    fn geoip_check_parses_country_and_upstream() {
+        let config = parse_with_geoip_check("country = \"CN\"\nupstream = \"cloudflare\"").unwrap();
+        let check = config.default.geoip_check.unwrap();
+        assert_eq!(
+            (check.country.as_str(), check.upstream.as_str()),
+            ("CN", "cloudflare")
+        );
+    }
+
+    #[test]
+    fn geoip_check_rejects_a_bad_country_or_unknown_upstream() {
+        for (check, expected) in [
+            (
+                "country = \"China\"\nupstream = \"cloudflare\"",
+                "two-letter",
+            ),
+            ("country = \"C1\"\nupstream = \"cloudflare\"", "two-letter"),
+            (
+                "country = \"CN\"\nupstream = \"missing\"",
+                "'missing' not found",
+            ),
+        ] {
+            let err = parse_with_geoip_check(check).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]

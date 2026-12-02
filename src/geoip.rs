@@ -3,7 +3,7 @@
 //! Supports loading from local file or downloading from URL.
 
 use anyhow::{Context, Result};
-use maxminddb::{geoip2, Reader};
+use maxminddb::{Reader, geoip2};
 use reqwest::Proxy;
 use std::fs;
 use std::io::Write;
@@ -35,7 +35,10 @@ impl GeoIpLookup {
 
     /// Create GeoIP lookup from configuration
     /// If URL is specified, downloads the database (with caching)
-    pub async fn from_config(config: &GeoIpConfig, proxy_config: Option<&ProxyConfig>) -> Result<Self> {
+    pub async fn from_config(
+        config: &GeoIpConfig,
+        proxy_config: Option<&ProxyConfig>,
+    ) -> Result<Self> {
         // If local path is specified, use it directly
         if let Some(ref path) = config.path {
             info!("Loading GeoIP database from local file: {}", path);
@@ -51,7 +54,10 @@ impl GeoIpLookup {
 
             if should_download {
                 if let Some(proxy_cfg) = proxy_config {
-                    info!("Downloading GeoIP database from: {} via proxy: {}", url, proxy_cfg.url);
+                    info!(
+                        "Downloading GeoIP database from: {} via proxy: {}",
+                        url, proxy_cfg.url
+                    );
                 } else {
                     info!("Downloading GeoIP database from: {}", url);
                 }
@@ -82,10 +88,7 @@ impl GeoIpLookup {
         match lookup_result.decode::<geoip2::Country>() {
             Ok(Some(result)) => {
                 // In maxminddb 0.27+, country.iso_code is directly accessible
-                let country_code = result
-                    .country
-                    .iso_code
-                    .map(|s| s.to_string());
+                let country_code = result.country.iso_code.map(|s| s.to_string());
                 trace!("GeoIP lookup {}: {:?}", ip, country_code);
                 country_code
             }
@@ -103,7 +106,6 @@ impl GeoIpLookup {
     }
 
     /// Check if an IP address is located in a specific country
-    #[allow(dead_code)]
     pub fn is_country(&self, ip: IpAddr, country_code: &str) -> bool {
         self.lookup_country(ip)
             .map(|code| code.eq_ignore_ascii_case(country_code))
@@ -170,7 +172,11 @@ fn should_download_db(cache_path: &Path, update_interval_hours: u64) -> bool {
 }
 
 /// Download mmdb file from URL
-async fn download_mmdb(url: &str, cache_path: &Path, proxy_config: Option<&ProxyConfig>) -> Result<()> {
+async fn download_mmdb(
+    url: &str,
+    cache_path: &Path,
+    proxy_config: Option<&ProxyConfig>,
+) -> Result<()> {
     // Create cache directory if it doesn't exist
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent)

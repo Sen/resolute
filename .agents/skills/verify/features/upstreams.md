@@ -6,6 +6,8 @@ Resolute forwards queries to named upstreams over DNS over HTTPS (`type = "doh"`
 
 - `upstream-doh-direct` resolves through a DoH URL with no proxy.
 - `upstream-dot-direct` resolves through a DoT server and verifies its TLS hostname.
+- `upstream-dot-reuse` keeps up to 4 idle DoT connections per upstream for 30 seconds and reuses them. A reused connection the server already closed is retried once on a new connection.
+- `upstream-timeout` answers SERVFAIL when an upstream accepts the connection but never replies.
 - `upstream-proxy` sends upstream traffic through `[proxies.*]`. A rule-level `proxy` overrides the upstream's proxy.
 
 ## How to get to it (user POV)
@@ -20,6 +22,8 @@ Preconditions:
 
 - **DoH direct.** On the base launch, run `$V q doh example.com A`. The log shows `-> cloudflare via direct` with answers.
 - **DoT direct.** Run `$V stop`, then `DOT=1 $V launch`, then `$V q dot one.one.one.one A`. Expected result: the log shows `[rule#5 domain:one.one.one.one] -> cloudflare_dot via direct` with `1.1.1.1`/`1.0.0.1` answers.
+- **DoT connection reuse.** With `DOT=1`, query `one.one.one.one` with A, then AAAA, TXT, and NS within a few seconds. A cache miss on each type reaches `cloudflare_dot`. The first query opens the connection (about 400 to 600 msec). The later ones reuse it and are about one round trip faster. `lsof -nP -a -p $(cat target/verify/current/pid) -iTCP@1.1.1.1:853` shows one `ESTABLISHED` connection that stays open after the queries. Cloudflare closes an idle DoT connection after about 10 seconds. To see the retry, copy the run's config with `log_level = "debug"`, start the binary on another port, query, wait 12 seconds, and query again. The log shows `Reused DOT connection failed, retrying on a new one: early eof`, followed by the routing line.
+- **Stalled upstream.** Run `$V stop`, then `STALL=1 $V launch`, then `$V q stall stalled.test A +time=15 +tries=1`. Expected result: `status: SERVFAIL` after about 10000 msec, and the log shows `Failed to resolve query: DOT query to 127.0.0.1:<port> timed out after 10s`. Repeat with `+tcp`.
 - **Proxy.** This needs a working proxy that you are allowed to use. Copy `target/verify/current/config.toml`, add `[proxies.p]` with `url` and `outbound_ip`, set `proxy = "p"` on one upstream, and start the binary yourself on a new port. The log line shows `via p`. The base launch has no proxy, so report this journey as skipped with that precondition unless the user provides one.
 
 ## Gotchas

@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::RecordType;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -63,6 +64,15 @@ type Connect<'a> = dyn FnMut(String, &UpstreamConfig, Option<&ProxyConfig>) -> R
 struct Routes {
     rules: Vec<CompiledRule>,
     default: Route,
+    /// Re-asks a default-route query whose answer is outside a country
+    geoip_check: Option<GeoIpCheckRoute>,
+}
+
+/// The compiled `[default.geoip_check]`.
+struct GeoIpCheckRoute {
+    /// Uppercase two-letter country code
+    country: String,
+    route: Route,
 }
 
 impl Routes {
@@ -100,7 +110,19 @@ impl Routes {
             &mut clients,
             connect,
         )?;
-        Ok(Self { rules, default })
+        // The check's upstream uses its own proxy and EDNS mode.
+        let geoip_check = match &config.default.geoip_check {
+            Some(check) => Some(GeoIpCheckRoute {
+                country: check.country.to_ascii_uppercase(),
+                route: build_route(config, &check.upstream, None, None, &mut clients, connect)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            rules,
+            default,
+            geoip_check,
+        })
     }
 
     /// Pick the route for a query: the first matching rule, else the default.
@@ -333,9 +355,7 @@ impl Router {
         }
 
         let (route, match_info) = self.routes.select(&query_name);
-        let result = route.query(request.clone()).await;
-
-        let route_record = RouteRecord {
+        let mut route_record = RouteRecord {
             rule_index: match_info.as_ref().map(|m| m.rule_index as u32),
             matched: match_info
                 .as_ref()
@@ -344,36 +364,44 @@ impl Router {
             proxy: route.proxy_name.clone(),
             ecs: route.edns_subnet.as_ref().map(ecs_text),
         };
-        let mut response = match result {
+        let mut response = match route.query(request.clone()).await {
             Ok(response) => response,
             Err(e) => {
-                record(
-                    Some(route_record),
-                    ResponseCode::ServFail,
-                    &[],
-                    Some(format!("{:#}", e)),
-                );
+                let error = format!("{:#}", e);
+                record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
                 return Err(e);
             }
         };
+        let mut answers = self.describe_answers(&response);
+
+        if match_info.is_none()
+            && let Some(check) = &self.routes.geoip_check
+            && none_in_country(&extract_response_ips(&response), |ip| {
+                self.geoip.is_country(ip, &check.country)
+            })
+        {
+            log_answer(&query_name, query_type, &route_record, &response, &answers);
+            route_record = RouteRecord {
+                rule_index: None,
+                matched: Some(format!("geoip:!{}", check.country)),
+                upstream: check.route.upstream_name.clone(),
+                proxy: check.route.proxy_name.clone(),
+                ecs: check.route.edns_subnet.as_ref().map(ecs_text),
+            };
+            response = match check.route.query(request.clone()).await {
+                Ok(response) => response,
+                Err(e) => {
+                    let error = format!("{:#}", e);
+                    record(Some(route_record), ResponseCode::ServFail, &[], Some(error));
+                    return Err(e);
+                }
+            };
+            answers = self.describe_answers(&response);
+        }
+
         // Ensure response has correct ID
         response.set_id(request.id());
-
-        let answers = self.describe_answers(&response);
-        info!(
-            "{} {:?} [{}] -> {} via {} [ECS:{}] => {}",
-            query_name.trim_end_matches('.'),
-            query_type,
-            route_record
-                .rule_index
-                .zip(route_record.matched.as_deref())
-                .map(|(index, matched)| format!("rule#{} {}", index, matched))
-                .unwrap_or_else(|| "default".to_string()),
-            route_record.upstream,
-            route_record.proxy.as_deref().unwrap_or("direct"),
-            route_record.ecs.as_deref().unwrap_or("none"),
-            result_text(&response, &answers)
-        );
+        log_answer(&query_name, query_type, &route_record, &response, &answers);
         record(Some(route_record), response.response_code(), &answers, None);
 
         // Cache the response
@@ -403,6 +431,37 @@ impl Router {
     }
 }
 
+/// Whether a GeoIP check asks again: the answer has addresses and none is in the country.
+fn none_in_country(ips: &[IpAddr], in_country: impl Fn(IpAddr) -> bool) -> bool {
+    !ips.is_empty() && !ips.iter().any(|&ip| in_country(ip))
+}
+
+/// Log where a query went and what came back, as
+/// `name TYPE [rule#N match | default] -> upstream via proxy [ECS:subnet] => answers`.
+fn log_answer(
+    query_name: &str,
+    query_type: RecordType,
+    route: &RouteRecord,
+    response: &Message,
+    answers: &[String],
+) {
+    let label = match (route.rule_index, route.matched.as_deref()) {
+        (Some(index), Some(matched)) => format!("rule#{} {}", index, matched),
+        (None, Some(matched)) => format!("default {}", matched),
+        _ => "default".to_string(),
+    };
+    info!(
+        "{} {:?} [{}] -> {} via {} [ECS:{}] => {}",
+        query_name.trim_end_matches('.'),
+        query_type,
+        label,
+        route.upstream,
+        route.proxy.as_deref().unwrap_or("direct"),
+        route.ecs.as_deref().unwrap_or("none"),
+        result_text(response, answers)
+    );
+}
+
 /// The part of a log line after `=>`: the answers, or the response code when there are none.
 fn result_text(response: &Message, answers: &[String]) -> String {
     if answers.is_empty() {
@@ -430,7 +489,7 @@ mod tests {
     use crate::edns::extract_edns_client_subnet;
     use async_trait::async_trait;
     use hickory_proto::op::Query;
-    use hickory_proto::rr::{Name, RecordType};
+    use hickory_proto::rr::Name;
     use std::sync::Mutex;
 
     /// Records each query it receives as (client label, message) and echoes it back.
@@ -489,8 +548,18 @@ edns_client_ip = "203.0.113.0/24"
 domain_suffix = [".same.test"]
 upstream = "up"
 
+[upstreams.check]
+type = "doh"
+url = "https://check.invalid/dns-query"
+proxy = "p2"
+edns_client_ip = "proxy"
+
 [default]
 upstream = "up"
+
+[default.geoip_check]
+country = "cn"
+upstream = "check"
 "#;
 
     /// Compile CONFIG with fake upstreams; returns the routes, the labels of every
@@ -566,6 +635,37 @@ upstream = "up"
     #[test]
     fn test_routes_share_one_client_per_upstream_and_proxy() {
         let (_, connected, _) = compile();
-        assert_eq!(connected, vec!["up@p1", "up@p2"]);
+        assert_eq!(connected, vec!["up@p1", "up@p2", "check@p2"]);
+    }
+
+    #[tokio::test]
+    async fn test_geoip_check_route_uses_its_upstream_proxy_and_ecs() {
+        let (routes, _, seen) = compile();
+        let check = routes.geoip_check.as_ref().unwrap();
+        assert_eq!(check.country, "CN");
+
+        let mut message = Message::new();
+        message.add_query(Query::query(
+            Name::from_ascii("x.test.").unwrap(),
+            RecordType::A,
+        ));
+        check.route.query(message).await.unwrap();
+        let (label, sent) = seen.lock().unwrap().pop().unwrap();
+        let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
+        assert_eq!(
+            (label.as_str(), ecs.as_deref()),
+            ("check@p2", Some("198.51.100.2"))
+        );
+    }
+
+    #[test]
+    fn test_geoip_check_asks_again_only_when_no_address_is_in_the_country() {
+        let cn: IpAddr = "223.5.5.5".parse().unwrap();
+        let us: IpAddr = "8.8.8.8".parse().unwrap();
+        let in_cn = |ip: IpAddr| ip == cn;
+        assert!(none_in_country(&[us], in_cn));
+        assert!(!none_in_country(&[us, cn], in_cn));
+        assert!(!none_in_country(&[cn], in_cn));
+        assert!(!none_in_country(&[], in_cn));
     }
 }

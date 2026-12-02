@@ -9,6 +9,7 @@ Resolute picks the upstream for each query by checking the configured `[[rules]]
 - `route-keyword` matches a `domain_keyword` substring.
 - `route-list-file` matches `domain:` (suffix) and `full:` (exact) lines in a local v2fly-format `domain_list_file`.
 - `route-default` sends a query that matches no rule to the `[default]` upstream.
+- `route-geoip-check` asks `cloudflare` again when a default-route answer has A/AAAA addresses and none is in CN (only with `GEOCHECK=1`).
 - `route-geosite` matches `domain_list` names from v2fly geosite (not in the base config; see Gotchas).
 
 ## How to get to it (user POV)
@@ -27,6 +28,7 @@ Preconditions:
 - **List file, full.** Run `$V q rule-list-full www.example.net A`. The log shows `[rule#4 domain:www.example.net] -> cloudflare`.
 - **List file, suffix.** Run `$V q rule-list-suffix www.example.org A`. The log shows `[rule#4 domain_suffix:example.org] -> cloudflare`.
 - **Default.** Run `$V q rule-default github.com A`. The log shows `github.com A [default] -> alidns via direct`.
+- **GeoIP check.** Run `$V stop`, then `GEOCHECK=1 $V launch`, then `$V q geo github.com A`. The log has two lines: `github.com A [default] -> alidns ... => <ip>(SG or another non-CN country)`, then `github.com A [default geoip:!CN] -> cloudflare via direct [ECS:none] => ...`. dig shows the second answer. `$V q geo-cn baidu.com A` logs only `[default] -> alidns ... (CN)`. With `WEB=1` also set, `$V web "/log?q=github.com"` shows `default geoip:!CN` and `cloudflare via direct`.
 - **First match wins.** `example.com` is rule #1 only. `sub.example.com` matches no rule, so `$V q rule-nomatch sub.example.com A` logs `[default] -> alidns ... => NXDomain`.
 
 ## Gotchas

@@ -1,4 +1,4 @@
-//! Resolute - A DNS proxy with DOH/DOT support, EDNS Client Subnet, and GeoIP-based routing.
+//! Resolute - A DNS proxy with DOH/DOT support, EDNS Client Subnet, and a GeoIP check on answers.
 
 // Use jemalloc as the global allocator (Linux/macOS only, better performance)
 #[cfg(not(target_env = "msvc"))]
@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{info, Level};
+use tracing::{Level, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -32,7 +32,7 @@ use crate::query_log::{QueryLog, QueryLogReader};
 use crate::router::Router;
 use crate::server::DnsServer;
 
-/// Resolute - A DNS proxy with DOH/DOT support, EDNS Client Subnet, and GeoIP-based routing.
+/// Resolute - A DNS proxy with DOH/DOT support, EDNS Client Subnet, and a GeoIP check on answers.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
@@ -61,7 +61,10 @@ async fn main() -> Result<()> {
     }
 
     // Initialize GeoIP database (may download from URL)
-    let geoip_proxy = config.geoip.proxy.as_ref()
+    let geoip_proxy = config
+        .geoip
+        .proxy
+        .as_ref()
         .and_then(|name| config.proxies.get(name));
     let geoip = GeoIpLookup::from_config(&config.geoip, geoip_proxy)
         .await

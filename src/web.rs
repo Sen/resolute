@@ -424,6 +424,7 @@ impl From<LogEntry> for Row {
             Some(route) => (
                 Some(match (route.rule_index, route.matched) {
                     (Some(index), Some(matched)) => format!("rule#{index} {matched}"),
+                    (None, Some(matched)) => format!("default {matched}"),
                     _ => "default".to_string(),
                 }),
                 Some(format!(
