@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, Query};
 use hickory_proto::serialize::binary::BinDecodable;
 use rustls::pki_types::ServerName;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -159,28 +159,51 @@ impl DotClient {
     }
 
     /// Send a DNS query over an idle connection, or a new one. The server may have closed
-    /// the idle connection, so a failure there is retried once on a new connection.
+    /// the idle connection, or left a reply to an earlier query on it, so a failure there
+    /// is retried once on a new connection.
     async fn send_query(&self, message: &Message) -> Result<Message> {
         let wire_format = message.to_vec()?;
 
         if let Some(mut stream) = self.take_idle() {
-            match exchange(&mut stream, &wire_format).await {
+            match ask(&mut stream, &wire_format, message).await {
                 Ok(reply) => {
                     self.put_idle(stream);
-                    return parse_reply(&reply);
+                    return Ok(reply);
                 }
                 Err(e) => debug!(
-                    "[{}] Reused DOT connection failed, retrying on a new one: {}",
+                    "[{}] Reused DOT connection failed, retrying on a new one: {:#}",
                     self.name, e
                 ),
             }
         }
 
         let mut stream = self.open().await?;
-        let reply = exchange(&mut stream, &wire_format).await?;
+        let reply = ask(&mut stream, &wire_format, message).await?;
         self.put_idle(stream);
-        parse_reply(&reply)
+        Ok(reply)
     }
+}
+
+/// Ask `query` (`wire_format` on the wire) on `stream` and read its reply. A reply
+/// whose ID or question differs answers another query, such as a later frame of a
+/// zone transfer, and fails: the connection is out of step and must not be reused.
+async fn ask(stream: &mut TlsConnection, wire_format: &[u8], query: &Message) -> Result<Message> {
+    let reply = Message::from_bytes(&exchange(stream, wire_format).await?)
+        .context("Failed to parse DOT response")?;
+    if reply.id() != query.id() || !same_questions(reply.queries(), query.queries()) {
+        anyhow::bail!("DOT response does not answer the query sent");
+    }
+    Ok(reply)
+}
+
+/// Whether two question sections ask the same, ignoring name case and the root label.
+fn same_questions(a: &[Query], b: &[Query]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.name().eq_ignore_root(b.name())
+                && a.query_type() == b.query_type()
+                && a.query_class() == b.query_class()
+        })
 }
 
 /// Send one length-prefixed query on `stream` and read the length-prefixed reply.
@@ -197,10 +220,6 @@ async fn exchange(stream: &mut TlsConnection, query: &[u8]) -> std::io::Result<V
     stream.read_exact(&mut reply).await?;
     trace!("Received DOT response ({} bytes)", reply.len());
     Ok(reply)
-}
-
-fn parse_reply(reply: &[u8]) -> Result<Message> {
-    Message::from_bytes(reply).context("Failed to parse DOT response")
 }
 
 /// Trait alias for async read + write
@@ -234,7 +253,7 @@ impl UpstreamClient for DotClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, OpCode, Query};
+    use hickory_proto::op::{MessageType, OpCode};
     use hickory_proto::rr::{Name, RecordType};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -266,11 +285,20 @@ mod tests {
         );
     }
 
-    /// A local DoT server for `dot.test` that answers every query with an empty reply.
-    /// With `close_after_reply`, it closes each connection after one reply, the way a
-    /// server drops an idle connection. Returns its address and a count of accepted
-    /// connections.
-    async fn local_dot_server(close_after_reply: bool) -> (String, Arc<AtomicUsize>) {
+    /// What the local DoT server does after it answers a query.
+    #[derive(Clone, Copy, PartialEq)]
+    enum AfterReply {
+        /// Wait for the next query on the same connection
+        KeepOpen,
+        /// Close the connection, the way a server drops an idle connection
+        Close,
+        /// Send the reply a second time, like the later frames of a zone transfer
+        RepeatReply,
+    }
+
+    /// A local DoT server for `dot.test` that answers every query with an empty reply,
+    /// then does `after_reply`. Returns its address and a count of accepted connections.
+    async fn local_dot_server(after_reply: AfterReply) -> (String, Arc<AtomicUsize>) {
         let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/dot.crt")).unwrap();
         let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/dot.key")).unwrap();
         let config = rustls::ServerConfig::builder()
@@ -298,12 +326,13 @@ mod tests {
                         tls.read_exact(&mut query).await.unwrap();
                         let mut reply = Message::from_vec(&query).unwrap();
                         reply.set_message_type(MessageType::Response);
-                        let reply = reply.to_vec().unwrap();
-                        tls.write_all(&(reply.len() as u16).to_be_bytes())
-                            .await
-                            .unwrap();
+                        let mut reply = reply.to_vec().unwrap();
+                        reply.splice(0..0, (reply.len() as u16).to_be_bytes());
                         tls.write_all(&reply).await.unwrap();
-                        if close_after_reply {
+                        if after_reply == AfterReply::RepeatReply {
+                            tls.write_all(&reply).await.unwrap();
+                        }
+                        if after_reply == AfterReply::Close {
                             tls.shutdown().await.unwrap();
                             return;
                         }
@@ -331,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_queries_reuse_one_connection() {
-        let (server, accepted) = local_dot_server(false).await;
+        let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
         let client = local_client(server);
 
         for domain in ["a.example.com", "b.example.com", "c.example.com"] {
@@ -347,7 +376,25 @@ mod tests {
 
     #[tokio::test]
     async fn query_on_a_connection_the_server_closed_retries_on_a_new_one() {
-        let (server, accepted) = local_dot_server(true).await;
+        let (server, accepted) = local_dot_server(AfterReply::Close).await;
+        let client = local_client(server);
+
+        client
+            .query(create_test_query("a.example.com"))
+            .await
+            .unwrap();
+        let response = client
+            .query(create_test_query("b.example.com"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.queries()[0].name().to_string(), "b.example.com.");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reply_left_over_from_an_earlier_query_is_not_taken_as_the_answer() {
+        let (server, accepted) = local_dot_server(AfterReply::RepeatReply).await;
         let client = local_client(server);
 
         client
