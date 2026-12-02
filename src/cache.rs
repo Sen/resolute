@@ -105,6 +105,7 @@ impl DnsCache {
             return Some(reply_from_cache(
                 &cached.response,
                 request,
+                cached.ttl_secs,
                 cached.stored_at.elapsed(),
             ));
         }
@@ -202,24 +203,32 @@ impl DnsCache {
     }
 }
 
-/// Rebuild a cached response as the reply to `request`, `elapsed` after it was stored.
-fn reply_from_cache(cached: &Message, request: &Message, elapsed: Duration) -> Message {
+/// Rebuild a cached response as the reply to `request`, `elapsed` after it was stored
+/// for `ttl_secs`.
+fn reply_from_cache(
+    cached: &Message,
+    request: &Message,
+    ttl_secs: u32,
+    elapsed: Duration,
+) -> Message {
     let mut reply = cached.clone();
     reply.set_id(request.id());
     reply.set_recursion_desired(request.recursion_desired());
     *reply.queries_mut() = request.queries().to_vec();
 
     let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
-    age(reply.answers_mut(), elapsed);
-    age(reply.name_servers_mut(), elapsed);
-    age(reply.additionals_mut(), elapsed);
+    let remaining = ttl_secs.saturating_sub(elapsed);
+    age(reply.answers_mut(), elapsed, remaining);
+    age(reply.name_servers_mut(), elapsed, remaining);
+    age(reply.additionals_mut(), elapsed, remaining);
     reply
 }
 
-/// Reduce each record's TTL by `secs`, stopping at zero.
-fn age(records: &mut [Record], secs: u32) {
+/// Reduce each record's TTL by `elapsed`, but not below `remaining`, the entry's time
+/// left in the cache: `min_ttl` can keep an entry longer than its records' own TTLs.
+fn age(records: &mut [Record], elapsed: u32, remaining: u32) {
     for record in records {
-        record.set_ttl(record.ttl().saturating_sub(secs));
+        record.set_ttl(record.ttl().saturating_sub(elapsed).max(remaining));
     }
 }
 
@@ -342,11 +351,24 @@ mod tests {
         let first = request(1, "example.com.", RecordType::A);
         let stored = response(&first, ResponseCode::NoError, Some(300));
 
-        let reply = reply_from_cache(&stored, &first, Duration::from_secs(100));
+        let reply = reply_from_cache(&stored, &first, 300, Duration::from_secs(100));
         assert_eq!(reply.answers()[0].ttl(), 200);
 
-        let reply = reply_from_cache(&stored, &first, Duration::from_secs(1000));
+        let reply = reply_from_cache(&stored, &first, 300, Duration::from_secs(1000));
         assert_eq!(reply.answers()[0].ttl(), 0);
+    }
+
+    #[test]
+    fn test_cached_reply_ttls_last_as_long_as_the_entry() {
+        // A 42s record kept for min_ttl = 60s must not be served with TTL 0 after 42s.
+        let first = request(1, "example.com.", RecordType::A);
+        let stored = response(&first, ResponseCode::NoError, Some(42));
+
+        let reply = reply_from_cache(&stored, &first, 60, Duration::from_secs(10));
+        assert_eq!(reply.answers()[0].ttl(), 50);
+
+        let reply = reply_from_cache(&stored, &first, 60, Duration::from_secs(54));
+        assert_eq!(reply.answers()[0].ttl(), 6);
     }
 
     #[tokio::test]

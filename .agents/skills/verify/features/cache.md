@@ -23,4 +23,5 @@ Preconditions:
 ## Gotchas
 
 - The readiness and doctor probes use unique `probe-*.invalid` names, so they never prime the cache for journey names.
+- A record whose TTL is below `min_ttl` (default 60) stays cached for `min_ttl`, and a cached reply never shows a TTL below the entry's time left. To see the TTL 0 regression, query a name with a short TTL (such as `www.baidu.cn`, whose A record is often under 60s) and repeat it after the record's own TTL has run out but before 60s.
 - A response with TTL 0 is not cached. A second query then shows a routing line again, which is correct behavior.
