@@ -61,7 +61,8 @@ impl DnsServer {
     async fn run_udp(self: Arc<Self>, addr: SocketAddr, socket: UdpSocket) {
         let socket = Arc::new(socket);
 
-        let mut buf = vec![0u8; 4096];
+        // The largest UDP payload: a relayed message, such as a signed UPDATE, may be large
+        let mut buf = vec![0u8; 65535];
         loop {
             match socket.recv_from(&mut buf).await {
                 Ok((len, src)) => {
@@ -271,16 +272,21 @@ enum Transport {
     Tcp,
 }
 
+/// The largest UDP reply sent: under the largest datagram every platform sends by default
+/// (about 9 KiB on macOS), whatever payload size a client advertises.
+const MAX_UDP_REPLY: usize = 8192;
+
 impl Transport {
     /// The largest reply `request`'s sender accepts. Over UDP that is its EDNS payload
-    /// size, or 512 bytes without EDNS (RFC 6891 treats sizes below 512 as 512).
+    /// size, or 512 bytes without EDNS (RFC 6891 treats sizes below 512 as 512), up to
+    /// `MAX_UDP_REPLY`.
     fn reply_limit(self, request: &Message) -> usize {
         match self {
             Transport::Udp => request
                 .extensions()
                 .as_ref()
-                .map_or(512, |edns| edns.max_payload().max(512))
-                .into(),
+                .map_or(512, |edns| usize::from(edns.max_payload().max(512)))
+                .min(MAX_UDP_REPLY),
             Transport::Tcp => usize::from(u16::MAX),
         }
     }
@@ -381,10 +387,6 @@ async fn answer<R: Into<Reply>>(
     encode(&truncated)
 }
 
-/// The most a signed relayed reply may be to go out whole over UDP: under the largest
-/// datagram every platform sends by default (about 9 KiB on macOS).
-const MAX_WHOLE_UDP_REPLY: usize = 8192;
-
 /// A relayed reply over the client's limit. It is never re-encoded, which could change the
 /// bytes a TSIG or SIG(0) signature covers and still fit.
 fn oversized_relayed_reply(
@@ -396,10 +398,6 @@ fn oversized_relayed_reply(
         "Relayed reply of {} bytes is over the client's limit",
         bytes.len()
     );
-    // Over 65535 bytes, the TCP length prefix cannot carry it
-    if let Transport::Tcp = transport {
-        return encode(&error_response(request, ResponseCode::ServFail));
-    }
     // A client checks a signed reply's signature first, and a cut reply has none, so the
     // whole reply goes out, past the limit, which a client with a larger receive buffer
     // (BIND's nsupdate has one) still takes.
@@ -407,11 +405,13 @@ fn oversized_relayed_reply(
         request.additionals().last().is_some_and(|record| {
             matches!(record.record_type(), RecordType::TSIG | RecordType::SIG)
         }) || !request.signature().is_empty();
-    if signed && bytes.len() <= MAX_WHOLE_UDP_REPLY {
+    // Over TCP the reply is past 65535 bytes, which the length prefix cannot carry
+    if signed && bytes.len() <= MAX_UDP_REPLY && matches!(transport, Transport::Udp) {
         return Some(bytes);
     }
-    // Otherwise cut to its header and full rcode, without TC: asking again over TCP would
-    // send the message upstream a second time, where it may already have been applied.
+    // Otherwise cut to its header and full rcode, without TC: asking again (over TCP, or
+    // after a failure) would send the message upstream a second time, where it may already
+    // have been applied.
     let rcode = match Message::from_vec(&bytes) {
         Ok(reply) => reply.response_code(),
         Err(_) => Header::from_bytes(&bytes)
@@ -742,21 +742,29 @@ mod tests {
         assert_eq!(bytes, wire);
         // Past what a platform may send in one datagram, it is cut
         let mut wire = oversized_wire(0);
-        wire.resize(MAX_WHOLE_UDP_REPLY + 1, 0xff);
+        wire.resize(MAX_UDP_REPLY + 1, 0xff);
         let bytes = relayed_answer(&request, Transport::Udp, wire).await;
         assert_eq!(Message::from_vec(&bytes).unwrap().answers().len(), 0);
         assert!(bytes.len() < 512);
     }
 
+    #[test]
+    fn test_udp_limit_is_capped_whatever_the_client_advertises() {
+        let request = Message::from_vec(&request_with_edns(Some(65535))).unwrap();
+        assert_eq!(Transport::Udp.reply_limit(&request), MAX_UDP_REPLY);
+        let request = Message::from_vec(&request_with_edns(Some(1232))).unwrap();
+        assert_eq!(Transport::Udp.reply_limit(&request), 1232);
+    }
+
     #[tokio::test]
-    async fn test_oversized_relayed_reply_over_tcp_is_servfail_without_tc() {
-        let mut wire = oversized_wire(0);
+    async fn test_oversized_relayed_reply_over_tcp_is_cut_to_its_rcode_without_tc() {
+        let mut wire = oversized_wire(5);
         wire.resize(70_000, 0xff);
         let bytes = relayed_answer(&request_bytes(), Transport::Tcp, wire).await;
         let reply = Message::from_vec(&bytes).unwrap();
         assert_eq!(
             (reply.response_code(), reply.truncated()),
-            (ResponseCode::ServFail, false)
+            (ResponseCode::Refused, false)
         );
     }
 

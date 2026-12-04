@@ -267,7 +267,7 @@ impl DotClient {
         if reply.get(2).is_none_or(|flags| flags & 0x80 == 0) {
             anyhow::bail!("DOT reply is not a DNS response");
         }
-        self.put_idle(stream);
+        // Not kept for queries: a message such as a DSO one may leave state on it
         Ok(reply)
     }
 
@@ -614,6 +614,22 @@ mod tests {
             (reply.id(), reply.response_code(), reply.queries().len()),
             (1234, ResponseCode::NotImp, 0)
         );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_relays_connection_is_not_kept_for_queries() {
+        let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
+        let client = local_client(server);
+        let mut update = create_test_query("example.com");
+        update.set_op_code(OpCode::Update);
+
+        client.relay(update.to_vec().unwrap()).await.unwrap();
+        client
+            .query(create_test_query("a.example.com"))
+            .await
+            .unwrap();
+
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
