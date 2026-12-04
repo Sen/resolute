@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_socks::tcp::Socks5Stream;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 use super::UpstreamClient;
 use crate::config::ProxyConfig;
@@ -74,21 +74,21 @@ impl DotClient {
 
         let tls_connector = TlsConnector::from(Arc::new(tls_config));
 
-        // Only SOCKS5 proxy is supported for DOT (TCP connections)
-        let socks5_proxy = if let Some(proxy_config) = proxy {
-            if let Some(addr) = proxy_config.url.strip_prefix("socks5://") {
-                let addr = addr.to_string();
+        // Only a SOCKS5 proxy can carry a DoT connection. Refuse any other rather than
+        // connect directly while the route says the query went through the proxy.
+        let socks5_proxy = match proxy {
+            Some(proxy_config) => {
+                let Some(addr) = proxy_config.url.strip_prefix("socks5://") else {
+                    // `name` is "upstream@proxy"; the URL may hold a password, so it stays out
+                    anyhow::bail!(
+                        "DoT upstream '{}' cannot use its proxy: DoT supports only socks5:// proxies",
+                        name
+                    );
+                };
                 debug!("DOT client '{}' using SOCKS5 proxy: {}", name, addr);
-                Some(addr)
-            } else {
-                warn!(
-                    "DOT client '{}': HTTP proxy not supported for DOT, ignoring proxy config",
-                    name
-                );
-                None
+                Some(addr.to_string())
             }
-        } else {
-            None
+            None => None,
         };
 
         Ok(Self {
@@ -300,6 +300,27 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_proxy_other_than_socks5_is_refused_instead_of_ignored() {
+        let client = |url: &str| {
+            let proxy = ProxyConfig {
+                url: url.to_string(),
+                outbound_ip: "203.0.113.1".parse().unwrap(),
+                description: None,
+            };
+            DotClient::with_proxy(
+                "quad9@p1".to_string(),
+                "9.9.9.9:853".to_string(),
+                "dns.quad9.net".to_string(),
+                Some(&proxy),
+            )
+        };
+        let error = client("http://127.0.0.1:8080").err().unwrap();
+        assert!(error.to_string().contains("quad9@p1"), "{error}");
+        assert!(client("https://127.0.0.1:8080").is_err());
+        assert!(client("socks5://127.0.0.1:1080").is_ok());
     }
 
     #[test]

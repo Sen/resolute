@@ -13,7 +13,7 @@ A DNS proxy with DoH/DoT support, EDNS Client Subnet, and a GeoIP check on answe
 - **GeoIP Check** - Ask another upstream when a domain no rule covers resolves outside your country
 - **Upstream Failover** - List upstreams in order; a query moves on when one fails, times out, or is over its rate limit
 - **Domain Rules** - Support for v2fly/domain-list-community
-- **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding
+- **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding (DoT: SOCKS5 only; a route that would send a DoT upstream through any other proxy stops startup)
 - **DNS Caching** - Reduce latency and upstream load, optionally answering from expired entries while refreshing them
 - **Web Dashboard** - Query counts, cache hit and failure rates, top domains and clients, upstream times, and a searchable query log
 - **Cross-platform** - Linux, macOS, Windows

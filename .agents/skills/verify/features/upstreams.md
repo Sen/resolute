@@ -1,6 +1,6 @@
 # Upstreams
 
-Resolute forwards queries to named upstreams over DNS over HTTPS (`type = "doh"`) or DNS over TLS (`type = "dot"`). It connects directly or through an HTTP, HTTPS, or SOCKS5 proxy that is set on the upstream, on the rule, or under `[default]`.
+Resolute forwards queries to named upstreams over DNS over HTTPS (`type = "doh"`) or DNS over TLS (`type = "dot"`). It connects directly or through a proxy that is set on the upstream, on the rule, or under `[default]`: HTTP, HTTPS, or SOCKS5 for DoH, SOCKS5 only for DoT. A route that would send a DoT upstream through any other proxy stops startup.
 
 ## Sub-features
 

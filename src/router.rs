@@ -164,7 +164,8 @@ impl Routes {
                 rule.edns_client_ip.as_ref(),
                 &mut clients,
                 connect,
-            )?;
+            )
+            .with_context(|| format!("Rule #{}", idx + 1))?;
             let rule_index = idx + 1; // 1-based for display
             rules.push(CompiledRule {
                 domains: DomainMatcher::new(&rule_domains(rule, loaded_domains))
@@ -181,12 +182,14 @@ impl Routes {
             Some(&config.default.edns_client_ip),
             &mut clients,
             connect,
-        )?;
+        )
+        .context("[default]")?;
         // The check's upstreams use their own proxy and EDNS mode.
         let geoip_check = match &config.default.geoip_check {
             Some(check) => Some(GeoIpCheckRoute {
                 country: check.country.to_ascii_uppercase(),
-                order: build_order(config, &check.upstream, None, None, &mut clients, connect)?,
+                order: build_order(config, &check.upstream, None, None, &mut clients, connect)
+                    .context("[default.geoip_check]")?,
             }),
             None => None,
         };

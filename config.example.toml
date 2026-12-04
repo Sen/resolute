@@ -104,6 +104,8 @@ update_interval_hours = 24
 # Proxy Servers
 # Define proxy servers for forwarding DNS requests.
 # Supported protocols: http://, https://, socks5://
+# A DoT upstream can only use a socks5:// proxy; Resolute refuses to start if a rule,
+# [default] or geoip_check would send a DoT upstream through any other.
 # ============================================================================
 
 [proxies.hk]
