@@ -30,7 +30,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::geoip::GeoIpLookup;
-use crate::log_writer::LogWriter;
+use crate::log_writer::{FlushOnDrop, LogWriter};
 use crate::query_log::{QueryLog, QueryLogReader};
 use crate::router::Router;
 use crate::server::DnsServer;
@@ -54,8 +54,9 @@ async fn main() -> Result<()> {
     let config = Config::load(&config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
 
-    // Initialize logging
-    init_logging(&config.server.log_level)?;
+    // Initialize logging. Held to the end of main, so the lines logged before an early
+    // error return are written out before the error is printed.
+    let _flush_log = init_logging(&config.server.log_level)?;
 
     info!("Starting Resolute DNS proxy");
     info!("Config loaded from: {:?}", config_path);
@@ -110,15 +111,17 @@ async fn main() -> Result<()> {
 }
 
 /// Initialize logging with the specified level, buffered by `LogWriter`
-fn init_logging(level: &str) -> Result<()> {
+fn init_logging(level: &str) -> Result<FlushOnDrop> {
     let level = level.parse::<Level>().unwrap_or(Level::INFO);
 
     let filter = EnvFilter::builder()
         .with_default_directive(level.into())
         .from_env_lossy();
 
+    let writer = LogWriter::stdout().context("Failed to start the log flush thread")?;
+    let flush_on_drop = writer.flush_on_drop();
     tracing_subscriber::fmt()
-        .with_writer(LogWriter::stdout().context("Failed to start the log flush thread")?)
+        .with_writer(writer)
         .with_env_filter(filter)
         .with_target(true)
         .with_thread_ids(false)
@@ -127,5 +130,5 @@ fn init_logging(level: &str) -> Result<()> {
         .with_ansi(!cfg!(windows))
         .init();
 
-    Ok(())
+    Ok(flush_on_drop)
 }

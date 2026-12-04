@@ -77,6 +77,11 @@ impl<W: Write> LogWriter<W> {
         }
     }
 
+    /// A guard that writes out every buffered line when dropped.
+    pub fn flush_on_drop(&self) -> FlushOnDrop<W> {
+        FlushOnDrop(self.clone())
+    }
+
     /// Append one whole line; true when the buffer has grown past `MAX_PENDING`.
     fn append(&self, line: &[u8]) -> bool {
         let mut pending = lock(&self.shared.pending);
@@ -102,6 +107,17 @@ impl<W: Write> LogWriter<W> {
         // Keep the capacity of a steady stream of lines, not of a burst past the limit
         spare.shrink_to(MAX_PENDING);
         written
+    }
+}
+
+/// Writes out every buffered line when dropped, so lines logged just before `main` returns
+/// (such as the startup lines before a startup error) are not lost with the process.
+pub struct FlushOnDrop<W: Write = Stdout>(LogWriter<W>);
+
+impl<W: Write> Drop for FlushOnDrop<W> {
+    fn drop(&mut self) {
+        // Nowhere to report a failed stdout this late; its lines are dropped.
+        let _ = self.0.flush();
     }
 }
 
@@ -205,6 +221,22 @@ mod tests {
             writer.flush().unwrap();
             assert!(output.text().contains("second answer"));
         });
+    }
+
+    #[test]
+    fn dropping_the_guard_writes_out_the_buffered_lines() {
+        let output = Output::default();
+        let writer = LogWriter::new(output.clone());
+        let guard = writer.flush_on_drop();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || info!("starting"));
+        assert_eq!(output.text(), "");
+        drop(guard);
+        assert!(output.text().contains("starting"));
     }
 
     /// An output whose first write fails.
