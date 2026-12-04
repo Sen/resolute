@@ -64,6 +64,17 @@ stop_pid() {
   fi
 }
 
+# The resolute this run started and its run dir, so the exit trap can stop it when a run
+# ends early (dnsperf failing under set -e, Ctrl-C, or die); empty while none runs.
+RESOLUTE_PID=""
+RESOLUTE_DIR=""
+
+stop_resolute() {
+  [[ -n "$RESOLUTE_PID" ]] || return 0
+  stop_pid "$RESOLUTE_PID" "-c $RESOLUTE_DIR/config.toml"
+  RESOLUTE_PID=""
+}
+
 # Fake data, made once: query files and a domain list the size of a large geosite category.
 make_data() {
   mkdir -p "$DATA"
@@ -103,9 +114,10 @@ EOF
 start_resolute() {
   local dir="$1" port="$2"
   "$BIN" -c "$dir/config.toml" > "$dir/server.log" 2>&1 &
-  echo $! > "$dir/pid"
+  RESOLUTE_PID=$!
+  RESOLUTE_DIR="$dir"
   for _ in $(seq 1 60); do
-    kill -0 "$(cat "$dir/pid")" 2>/dev/null || { tail -20 "$dir/server.log" >&2; die "resolute exited during startup"; }
+    kill -0 "$RESOLUTE_PID" 2>/dev/null || { tail -20 "$dir/server.log" >&2; die "resolute exited during startup"; }
     if dig @127.0.0.1 -p "$port" +time=1 +tries=1 "ready-$RANDOM.bench.test" A 2>/dev/null | grep -q "status: NOERROR"; then
       return 0
     fi
@@ -124,7 +136,7 @@ run_once() {
   port="$(free_port 15453)"
   write_config "$dir" "$port" "$fake_port" "$mmdb"
   start_resolute "$dir" "$port"
-  pid="$(cat "$dir/pid")"
+  pid="$RESOLUTE_PID"
 
   local args=(-s 127.0.0.1 -p "$port" -l "$DURATION")
   case "$scenario" in
@@ -149,9 +161,9 @@ run_once() {
   dnsperf "${args[@]}" > "$dir/dnsperf.txt" 2>&1
   cpu_after="$(cpu_seconds "$pid")"
   local rss; rss="$(rss_mb "$pid")"
-  stop_pid "$pid" "-c $dir/config.toml"
+  stop_resolute
   tail -50 "$dir/server.log" > "$dir/server-tail.log"
-  rm -f "$dir/server.log" "$dir/pid"
+  rm -f "$dir/server.log"
 
   local completed qps latency lost runtime
   completed="$(dnsperf_field 'Queries completed' "$dir/dnsperf.txt")"
@@ -190,7 +202,7 @@ cmd_run() {
   local fake_port; fake_port="$(free_port 15480)"
   "$FAKE" "$fake_port" > "$out/fake_doh.log" 2>&1 &
   local fake_pid=$!
-  trap 'stop_pid '"$fake_pid"' fake_doh' EXIT
+  trap 'stop_resolute; stop_pid '"$fake_pid"' fake_doh' EXIT
   for _ in $(seq 1 20); do grep -q listening "$out/fake_doh.log" 2>/dev/null && break; sleep 0.25; done
 
   local scenario round
