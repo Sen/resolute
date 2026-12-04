@@ -104,13 +104,6 @@ impl GeoIpLookup {
             }
         }
     }
-
-    /// Check if an IP address is located in a specific country
-    pub fn is_country(&self, ip: IpAddr, country_code: &str) -> bool {
-        self.lookup_country(ip)
-            .map(|code| code.eq_ignore_ascii_case(country_code))
-            .unwrap_or(false)
-    }
 }
 
 /// Get the cache file path for a given URL

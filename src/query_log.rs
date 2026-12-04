@@ -43,8 +43,9 @@ pub struct QueryRecord {
     pub coalesced: bool,
     /// Response code, as in the routing log line (`NoError`, `NXDomain`, `ServFail`)
     pub rcode: String,
-    /// Answer IPs with their countries, `1.2.3.4(US), ...`; empty when there are none
-    pub answers: String,
+    /// Answer IPs with their countries, `1.2.3.4(US), ...`; empty when there are none.
+    /// Shared, so a record does not copy the text the router keeps with a cached answer.
+    pub answers: Arc<str>,
     /// Why Resolute answered SERVFAIL itself, when the upstream could not be reached
     pub error: Option<String>,
     pub duration_ms: u32,
@@ -565,7 +566,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     stale: row.get(17)?,
                     coalesced: row.get(18)?,
                     rcode: row.get(11)?,
-                    answers: row.get(12)?,
+                    answers: row.get::<_, String>(12)?.into(),
                     error: row.get(13)?,
                     duration_ms: row.get(14)?,
                 },
@@ -608,7 +609,7 @@ pub(crate) mod tests {
             stale: false,
             coalesced: false,
             rcode: "NoError".to_string(),
-            answers: "1.2.3.4(CN)".to_string(),
+            answers: "1.2.3.4(CN)".into(),
             error: None,
             duration_ms: 40,
         }
@@ -663,7 +664,7 @@ pub(crate) mod tests {
 
     fn failed(mut r: QueryRecord) -> QueryRecord {
         r.rcode = "ServFail".to_string();
-        r.answers = String::new();
+        r.answers = Arc::default();
         r.error = Some("connection timed out".to_string());
         r
     }

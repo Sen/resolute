@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use prost::Message;
-use regex::Regex;
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -122,13 +122,18 @@ impl DomainList {
     }
 }
 
-/// A domain list compiled for matching: names normalized, regexps compiled.
+/// A domain list compiled for matching: names normalized, and keywords and regexps
+/// compiled into one set, so a name is searched once for all of them.
 pub struct DomainMatcher {
     full: HashSet<String>,
     suffixes: HashSet<String>,
     keywords: Vec<String>,
-    regexps: Vec<Regex>,
+    /// Each keyword (escaped, in order), then each valid regexp (in order)
+    patterns: RegexSet,
 }
+
+/// The compiled size `Regex::new` allows one pattern; a set of n patterns may take n times.
+const REGEX_SIZE_LIMIT: usize = 10 << 20;
 
 /// Which entry of a `DomainMatcher` a name matched.
 pub struct DomainMatch<'a> {
@@ -138,29 +143,39 @@ pub struct DomainMatch<'a> {
 }
 
 impl DomainMatcher {
-    /// Compile a list. Invalid regexps are logged and skipped.
-    pub fn new(list: &DomainList) -> Self {
+    /// Compile a list. Invalid regexps are logged and skipped. Fails only when the set of
+    /// keywords and regexps grows past `REGEX_SIZE_LIMIT` for each of them.
+    pub fn new(list: &DomainList) -> Result<Self> {
+        let keywords: Vec<String> = list.keywords.iter().map(|k| k.to_lowercase()).collect();
         let regexps = list
             .regexps
             .iter()
-            .filter_map(|pattern| match Regex::new(pattern) {
-                Ok(regex) => Some(regex),
+            .filter(|pattern| match Regex::new(pattern) {
+                Ok(_) => true,
                 Err(e) => {
                     warn!("Skipping invalid domain regexp '{}': {}", pattern, e);
-                    None
+                    false
                 }
-            })
+            });
+        let patterns: Vec<String> = keywords
+            .iter()
+            .map(|k| regex::escape(k))
+            .chain(regexps.cloned())
             .collect();
-        Self {
-            full: list.domains.iter().map(|d| normalize_name(d)).collect(),
+        let patterns = RegexSetBuilder::new(&patterns)
+            .size_limit(REGEX_SIZE_LIMIT.saturating_mul(patterns.len().max(1)))
+            .build()
+            .context("Failed to compile the domain keywords and regexps")?;
+        Ok(Self {
+            full: list.domains.iter().map(normalize_name).collect(),
             suffixes: list
                 .domain_suffixes
                 .iter()
                 .map(|s| normalize_name(s.trim_start_matches('.')))
                 .collect(),
-            keywords: list.keywords.iter().map(|k| k.to_lowercase()).collect(),
-            regexps,
-        }
+            keywords,
+            patterns,
+        })
     }
 
     /// Match a name already passed through `normalize_name`. Checks exact names, then
@@ -186,25 +201,35 @@ impl DomainMatcher {
                 None => break,
             }
         }
-        if let Some(value) = self.keywords.iter().find(|k| name.contains(k.as_str())) {
-            return Some(DomainMatch {
-                kind: "domain_keyword",
-                value,
-            });
+        // Most names match nothing: only a match needs the slower search for which one
+        if !self.patterns.is_match(name) {
+            return None;
         }
-        self.regexps
-            .iter()
-            .find(|r| r.is_match(name))
-            .map(|r| DomainMatch {
+        let first = self.patterns.matches(name).iter().next()?;
+        Some(match self.keywords.get(first) {
+            Some(keyword) => DomainMatch {
+                kind: "domain_keyword",
+                value: keyword,
+            },
+            None => DomainMatch {
                 kind: "domain_regexp",
-                value: r.as_str(),
-            })
+                value: &self.patterns.patterns()[first],
+            },
+        })
     }
 }
 
-/// Lowercase a domain name and drop its trailing dot.
-pub fn normalize_name(name: &str) -> String {
-    name.trim_end_matches('.').to_lowercase()
+/// Lowercase a domain name and drop its trailing dot. An owned name is reused: only a
+/// name with non-ASCII characters is lowercased into a new String.
+pub fn normalize_name(name: impl Into<String>) -> String {
+    let mut name = name.into();
+    name.truncate(name.trim_end_matches('.').len());
+    if name.is_ascii() {
+        name.make_ascii_lowercase();
+        name
+    } else {
+        name.to_lowercase()
+    }
 }
 
 // ============================================================================
@@ -524,11 +549,20 @@ taobao.com @cn
             keywords: strings(keywords),
             regexps: strings(regexps),
         })
+        .unwrap()
     }
 
     fn matched(m: &DomainMatcher, name: &str) -> Option<(&'static str, String)> {
         m.matches(&normalize_name(name))
             .map(|hit| (hit.kind, hit.value.to_string()))
+    }
+
+    #[test]
+    fn test_normalize_name_lowercases_like_to_lowercase() {
+        assert_eq!(normalize_name("WWW.Example.COM."), "www.example.com");
+        assert_eq!(normalize_name(String::from("Example.com")), "example.com");
+        assert_eq!(normalize_name("Bücher.ÄÖ.de."), "bücher.äö.de");
+        assert_eq!(normalize_name("."), "");
     }
 
     #[test]
@@ -573,6 +607,35 @@ taobao.com @cn
             Some(("domain_regexp", r"^ads\..*\.com$".into()))
         );
         assert_eq!(matched(&m, "news.tracker.com."), None);
+    }
+
+    #[test]
+    fn test_the_first_keyword_then_the_first_regexp_in_list_order_wins() {
+        let m = matcher(&[], &[], &["zz", "oog", "go"], &["^g", "le"]);
+        assert_eq!(
+            matched(&m, "google.com"),
+            Some(("domain_keyword", "oog".into()))
+        );
+        let m = matcher(&[], &[], &["zz"], &["le", "^g"]);
+        assert_eq!(
+            matched(&m, "google.com"),
+            Some(("domain_regexp", "le".into()))
+        );
+        assert_eq!(
+            matched(&m, "example.net"),
+            Some(("domain_regexp", "le".into()))
+        );
+        assert_eq!(matched(&m, "yahoo.com"), None);
+    }
+
+    #[test]
+    fn test_a_keyword_matches_literally() {
+        let m = matcher(&[], &[], &["a.b"], &[]);
+        assert_eq!(
+            matched(&m, "xa.bx.com"),
+            Some(("domain_keyword", "a.b".into()))
+        );
+        assert_eq!(matched(&m, "axb.com"), None);
     }
 
     #[test]

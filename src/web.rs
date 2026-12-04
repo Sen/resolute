@@ -461,7 +461,7 @@ impl From<LogEntry> for Row {
             result: if r.answers.is_empty() {
                 r.rcode
             } else {
-                r.answers
+                r.answers.to_string()
             },
             failed,
             error: r.error,

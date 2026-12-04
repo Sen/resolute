@@ -20,8 +20,12 @@ use crate::config::ProxyConfig;
 /// Time a whole DoT query may take (connect, handshakes, and the reply), like DoH's limit.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Most idle connections kept open per upstream for later queries.
-const MAX_IDLE_CONNECTIONS: usize = 4;
+/// Most idle connections kept open per upstream for later queries. A connection carries
+/// one query at a time, so a burst of concurrent queries opens one connection for each
+/// query no idle one is left for; after the burst, connections past this many are closed,
+/// and the next burst as wide pays the TCP and TLS handshakes again. 16 covers the bursts
+/// a busy home network sends without holding many sockets open on a public resolver.
+const MAX_IDLE_CONNECTIONS: usize = 16;
 
 /// An idle connection older than this is closed instead of reused. Servers close idle DoT
 /// connections, and a connection silently dropped on the way would stall the query.
@@ -114,6 +118,9 @@ impl DotClient {
                         self.server, proxy_addr
                     )
                 })?;
+            stream
+                .set_nodelay(true)
+                .context("Failed to set TCP_NODELAY")?;
             Ok(Box::new(stream))
         } else {
             // Direct connection
@@ -121,6 +128,9 @@ impl DotClient {
             let stream = TcpStream::connect(&self.server)
                 .await
                 .with_context(|| format!("Failed to connect to DOT server {}", self.server))?;
+            stream
+                .set_nodelay(true)
+                .context("Failed to set TCP_NODELAY")?;
             Ok(Box::new(stream))
         }
     }
@@ -158,10 +168,10 @@ impl DotClient {
     /// the idle connection, or left a reply to an earlier query on it, so a failure there
     /// is retried once on a new connection.
     async fn send_query(&self, message: &Message) -> Result<Message> {
-        let wire_format = message.to_vec()?;
+        let framed = length_prefixed(message)?;
 
         if let Some(mut stream) = self.take_idle() {
-            match ask(&mut stream, &wire_format, message).await {
+            match ask(&mut stream, &framed, message).await {
                 Ok(reply) => {
                     self.put_idle(stream);
                     return Ok(reply);
@@ -174,17 +184,29 @@ impl DotClient {
         }
 
         let mut stream = self.open().await?;
-        let reply = ask(&mut stream, &wire_format, message).await?;
+        let reply = ask(&mut stream, &framed, message).await?;
         self.put_idle(stream);
         Ok(reply)
     }
 }
 
-/// Ask `query` (`wire_format` on the wire) on `stream` and read its reply. A reply
+/// `message` as DNS over TCP sends it: its length in two bytes, then the message. Built as
+/// one buffer, so it goes out in one TLS record.
+fn length_prefixed(message: &Message) -> Result<Vec<u8>> {
+    let wire_format = message.to_vec()?;
+    let len = u16::try_from(wire_format.len()).context("DNS query too long for DOT")?;
+    let mut framed = Vec::with_capacity(2 + wire_format.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&wire_format);
+    Ok(framed)
+}
+
+/// Ask `query` (`framed` on the wire, see `length_prefixed`) on `stream` and read its
+/// reply. A reply
 /// whose ID or question differs answers another query, such as a later frame of a
 /// zone transfer, and fails: the connection is out of step and must not be reused.
-async fn ask(stream: &mut TlsConnection, wire_format: &[u8], query: &Message) -> Result<Message> {
-    let reply = Message::from_bytes(&exchange(stream, wire_format).await?)
+async fn ask(stream: &mut TlsConnection, framed: &[u8], query: &Message) -> Result<Message> {
+    let reply = Message::from_bytes(&exchange(stream, framed).await?)
         .context("Failed to parse DOT response")?;
     if reply.id() != query.id() || !same_questions(reply.queries(), query.queries()) {
         anyhow::bail!("DOT response does not answer the query sent");
@@ -202,13 +224,12 @@ fn same_questions(a: &[Query], b: &[Query]) -> bool {
         })
 }
 
-/// Send one length-prefixed query on `stream` and read the length-prefixed reply.
-async fn exchange(stream: &mut TlsConnection, query: &[u8]) -> std::io::Result<Vec<u8>> {
-    let len = query.len() as u16;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(query).await?;
+/// Send one length-prefixed query on `stream` in one write and read the length-prefixed
+/// reply.
+async fn exchange(stream: &mut TlsConnection, framed: &[u8]) -> std::io::Result<Vec<u8>> {
+    stream.write_all(framed).await?;
     stream.flush().await?;
-    trace!("Sent DOT query ({} bytes)", query.len());
+    trace!("Sent DOT query ({} bytes)", framed.len());
 
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf).await?;
@@ -279,6 +300,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn query_goes_out_with_its_length_in_front() {
+        let query = create_test_query("example.com");
+        let wire = query.to_vec().unwrap();
+        let framed = length_prefixed(&query).unwrap();
+        assert_eq!(
+            framed[..2],
+            u16::try_from(wire.len()).unwrap().to_be_bytes()
+        );
+        assert_eq!(framed[2..], wire);
     }
 
     /// What the local DoT server does after it answers a query.
@@ -368,6 +401,29 @@ mod tests {
         }
 
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_burst_of_16_concurrent_queries_reuses_the_first_bursts_connections() {
+        let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
+        let client = Arc::new(local_client(server));
+
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            let mut burst = tokio::task::JoinSet::new();
+            for i in 0..16 {
+                let client = client.clone();
+                let query = create_test_query(&format!("q{i}.example.com"));
+                burst.spawn(async move { client.query(query).await });
+            }
+            while let Some(reply) = burst.join_next().await {
+                reply.unwrap().unwrap();
+            }
+            opened.push(accepted.load(Ordering::SeqCst));
+        }
+
+        // Every connection the first burst opened was kept, so the second opened none
+        assert_eq!(opened[1], opened[0]);
     }
 
     #[tokio::test]

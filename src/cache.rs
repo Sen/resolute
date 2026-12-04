@@ -38,10 +38,19 @@ pub struct CacheKey {
     client_subnet: Option<ClientSubnet>,
 }
 
+impl CacheKey {
+    /// The query name: lowercase, without the trailing dot
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// A cached upstream response and when it was stored
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CachedResponse {
     response: Message,
+    /// The response's addresses as the router logs them; they cannot change while cached
+    answers: Arc<str>,
     stored_at: Instant,
     /// How long this entry is fresh (seconds)
     ttl_secs: u32,
@@ -52,11 +61,11 @@ struct CachedResponse {
 /// Custom expiry policy that uses per-entry TTL
 struct DnsExpiry;
 
-impl Expiry<CacheKey, CachedResponse> for DnsExpiry {
+impl Expiry<CacheKey, Arc<CachedResponse>> for DnsExpiry {
     fn expire_after_create(
         &self,
         _key: &CacheKey,
-        value: &CachedResponse,
+        value: &Arc<CachedResponse>,
         _current_time: Instant,
     ) -> Option<Duration> {
         Some(Duration::from_secs(value.keep_secs))
@@ -67,7 +76,7 @@ impl Expiry<CacheKey, CachedResponse> for DnsExpiry {
     fn expire_after_update(
         &self,
         _key: &CacheKey,
-        value: &CachedResponse,
+        value: &Arc<CachedResponse>,
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
@@ -77,7 +86,8 @@ impl Expiry<CacheKey, CachedResponse> for DnsExpiry {
 
 /// DNS response cache
 pub struct DnsCache {
-    cache: Cache<CacheKey, CachedResponse>,
+    /// Behind an `Arc`, since `get` returns a clone of the stored value
+    cache: Cache<CacheKey, Arc<CachedResponse>>,
     config: CacheConfig,
     /// Cache statistics
     hits: AtomicU64,
@@ -90,6 +100,8 @@ pub struct DnsCache {
 #[derive(Debug)]
 pub struct CacheHit {
     pub reply: Message,
+    /// The `answers` the response was stored with
+    pub answers: Arc<str>,
     /// Built from an expired entry: the caller should start a background refresh
     pub stale: bool,
 }
@@ -98,6 +110,13 @@ pub struct CacheHit {
 pub struct RefreshGuard {
     refreshing: Arc<Mutex<HashSet<CacheKey>>>,
     key: CacheKey,
+}
+
+impl RefreshGuard {
+    /// The key of the entry being refreshed
+    pub fn key(&self) -> &CacheKey {
+        &self.key
+    }
 }
 
 impl Drop for RefreshGuard {
@@ -154,25 +173,29 @@ impl DnsCache {
     }
 
     /// Check if caching is enabled
-    pub fn is_enabled(&self) -> bool {
+    fn is_enabled(&self) -> bool {
         self.config.enabled && self.config.max_entries > 0
     }
 
-    /// Look up a cached reply for `request`: the stored response with the request's ID,
-    /// question and RD flag, and every TTL reduced by its time in the cache. With
-    /// `optimistic` on, an entry expired less than `optimistic_max_age` ago answers as
-    /// a stale answer with every TTL set to `optimistic_answer_ttl`.
-    pub async fn lookup(&self, request: &Message) -> Option<CacheHit> {
-        self.lookup_at(request, Instant::now()).await
-    }
-
-    async fn lookup_at(&self, request: &Message, now: Instant) -> Option<CacheHit> {
+    /// The cache key of `request`, or `None` when the cache is off or `request` is not
+    /// one it answers. Every other method takes the key built here.
+    pub fn key(&self, request: &Message) -> Option<CacheKey> {
         if !self.is_enabled() {
             return None;
         }
+        Self::make_key(request)
+    }
 
-        let key = Self::make_key(request)?;
-        let hit = self.find(&key, request, now).await;
+    /// Look up a cached reply for `request`, whose key is `key`: the stored response with
+    /// the request's ID, question and RD flag, and every TTL reduced by its time in the
+    /// cache. With `optimistic` on, an entry expired less than `optimistic_max_age` ago
+    /// answers as a stale answer with every TTL set to `optimistic_answer_ttl`.
+    pub async fn lookup(&self, key: &CacheKey, request: &Message) -> Option<CacheHit> {
+        self.lookup_at(key, request, Instant::now()).await
+    }
+
+    async fn lookup_at(&self, key: &CacheKey, request: &Message, now: Instant) -> Option<CacheHit> {
+        let hit = self.find(key, request, now).await;
         match &hit {
             Some(hit) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -188,12 +211,8 @@ impl DnsCache {
 
     /// Look up `request` like `lookup` again, for a query that already missed the cache:
     /// not counted in the statistics a second time.
-    pub async fn look_again(&self, request: &Message) -> Option<CacheHit> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let key = Self::make_key(request)?;
-        self.find(&key, request, Instant::now()).await
+    pub async fn look_again(&self, key: &CacheKey, request: &Message) -> Option<CacheHit> {
+        self.find(key, request, Instant::now()).await
     }
 
     async fn find(&self, key: &CacheKey, request: &Message, now: Instant) -> Option<CacheHit> {
@@ -208,6 +227,7 @@ impl DnsCache {
         if elapsed < ttl {
             return Some(CacheHit {
                 reply: reply_from_cache(&cached.response, request, cached.ttl_secs, elapsed),
+                answers: cached.answers.clone(),
                 stale: false,
             });
         }
@@ -217,32 +237,25 @@ impl DnsCache {
         }
         Some(CacheHit {
             reply: stale_reply(&cached.response, request, self.config.optimistic_answer_ttl),
+            answers: cached.answers.clone(),
             stale: true,
         })
     }
 
-    /// Claim the background refresh of `request`'s cache entry, or `None` when one is
+    /// Claim the background refresh of the entry under `key`, or `None` when one is
     /// already running. The refresh counts as running until the guard is dropped.
-    pub fn start_refresh(&self, request: &Message) -> Option<RefreshGuard> {
-        let key = Self::make_key(request)?;
+    pub fn start_refresh(&self, key: &CacheKey) -> Option<RefreshGuard> {
         lock(&self.refreshing)
             .insert(key.clone())
             .then(|| RefreshGuard {
                 refreshing: self.refreshing.clone(),
-                key,
+                key: key.clone(),
             })
     }
 
-    /// Store the upstream `response` to `request`, if its response code is cacheable.
-    pub async fn store(&self, request: &Message, response: &Message) {
-        if !self.is_enabled() {
-            return;
-        }
-
-        let Some(key) = Self::make_key(request) else {
-            return;
-        };
-
+    /// Store the upstream `response` under `key`, if its response code is cacheable, with
+    /// `answers`, the router's description of its addresses, handed back on a hit.
+    pub async fn store(&self, key: &CacheKey, response: &Message, answers: Arc<str>) {
         let Some(ttl) = self.calculate_ttl(response) else {
             trace!("Not caching {:?}: {:?}", key, response.response_code());
             return;
@@ -252,7 +265,7 @@ impl DnsCache {
             // An answer that must not be cached also replaces an expired one: a stale
             // entry must not keep answering for a name the upstream now says is gone.
             trace!("Not caching {:?}: TTL is 0", key);
-            self.cache.invalidate(&key).await;
+            self.cache.invalidate(key).await;
             return;
         }
 
@@ -265,6 +278,7 @@ impl DnsCache {
 
         let cached = CachedResponse {
             response: response.clone(),
+            answers,
             stored_at: Instant::now(),
             ttl_secs: ttl,
             keep_secs: u64::from(ttl)
@@ -276,7 +290,7 @@ impl DnsCache {
         };
 
         // Insert (TTL is handled by custom expiry policy)
-        self.cache.insert(key, cached).await;
+        self.cache.insert(key.clone(), Arc::new(cached)).await;
     }
 
     /// How long to cache a response, or `None` if its response code is not cacheable.
@@ -307,7 +321,7 @@ impl DnsCache {
     /// Cache key from the request's question and its DNSSEC flags. `None` for anything
     /// but a standard query with one question: an UPDATE or NOTIFY names a zone in that
     /// section, and two different ones must never share an answer.
-    pub fn make_key(request: &Message) -> Option<CacheKey> {
+    fn make_key(request: &Message) -> Option<CacheKey> {
         let [query] = request.queries() else {
             return None;
         };
@@ -315,7 +329,7 @@ impl DnsCache {
             return None;
         }
         Some(CacheKey {
-            name: normalize_name(&query.name().to_string()),
+            name: normalize_name(query.name().to_string()),
             query_type: query.query_type(),
             query_class: query.query_class(),
             dnssec_ok: request
@@ -454,6 +468,24 @@ mod tests {
         }
     }
 
+    /// `cache.lookup` for `request`; a miss when the cache gives it no key.
+    async fn lookup(cache: &DnsCache, request: &Message) -> Option<CacheHit> {
+        lookup_at(cache, request, Instant::now()).await
+    }
+
+    async fn lookup_at(cache: &DnsCache, request: &Message, now: Instant) -> Option<CacheHit> {
+        let key = cache.key(request)?;
+        cache.lookup_at(&key, request, now).await
+    }
+
+    /// `cache.store` of `response` to `request`, with no answers to describe; nothing when
+    /// the cache gives it no key.
+    async fn store(cache: &DnsCache, request: &Message, response: &Message) {
+        if let Some(key) = cache.key(request) {
+            cache.store(&key, response, "".into()).await;
+        }
+    }
+
     /// `secs` seconds from now, as seen by a lookup.
     fn later(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
@@ -492,20 +524,21 @@ mod tests {
         let cache = DnsCache::new(config());
         let first = request(1, "example.com.", RecordType::A);
 
-        assert!(cache.lookup(&first).await.is_none());
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        assert!(lookup(&cache, &first).await.is_none());
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
         assert!(
-            cache
-                .lookup(&request(2, "EXAMPLE.com.", RecordType::A))
+            lookup(&cache, &request(2, "EXAMPLE.com.", RecordType::A))
                 .await
                 .is_some()
         );
         assert!(
-            cache
-                .lookup(&request(3, "example.com.", RecordType::AAAA))
+            lookup(&cache, &request(3, "example.com.", RecordType::AAAA))
                 .await
                 .is_none()
         );
@@ -520,10 +553,10 @@ mod tests {
         let cache = DnsCache::new(config());
         let first = request(1, "example.com.", RecordType::A);
         let fresh = response(&first, ResponseCode::NoError, Some(300));
-        cache.store(&first, &fresh).await;
+        store(&cache, &first, &fresh).await;
 
         let second = request(4242, "Example.COM.", RecordType::A);
-        let cached = cache.lookup(&second).await.unwrap().reply;
+        let cached = lookup(&cache, &second).await.unwrap().reply;
 
         assert_eq!(cached.id(), 4242);
         assert_eq!(cached.queries(), second.queries());
@@ -590,17 +623,23 @@ mod tests {
         let cache = DnsCache::new(config());
 
         let missing = request(1, "missing.test.", RecordType::A);
-        cache
-            .store(&missing, &response(&missing, ResponseCode::NXDomain, None))
-            .await;
-        let cached = cache.lookup(&missing).await.unwrap().reply;
+        store(
+            &cache,
+            &missing,
+            &response(&missing, ResponseCode::NXDomain, None),
+        )
+        .await;
+        let cached = lookup(&cache, &missing).await.unwrap().reply;
         assert_eq!(cached.response_code(), ResponseCode::NXDomain);
 
         let broken = request(2, "broken.test.", RecordType::A);
-        cache
-            .store(&broken, &response(&broken, ResponseCode::ServFail, None))
-            .await;
-        assert!(cache.lookup(&broken).await.is_none());
+        store(
+            &cache,
+            &broken,
+            &response(&broken, ResponseCode::ServFail, None),
+        )
+        .await;
+        assert!(lookup(&cache, &broken).await.is_none());
     }
 
     #[tokio::test]
@@ -610,11 +649,14 @@ mod tests {
             ..Default::default()
         });
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
-        assert!(cache.lookup(&first).await.is_none());
+        assert!(lookup(&cache, &first).await.is_none());
     }
 
     #[test]
@@ -637,11 +679,14 @@ mod tests {
     async fn test_expired_entry_is_a_miss_without_optimistic() {
         let cache = DnsCache::new(config());
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
-        assert!(cache.lookup_at(&first, later(301)).await.is_none());
+        assert!(lookup_at(&cache, &first, later(301)).await.is_none());
     }
 
     #[tokio::test]
@@ -649,15 +694,18 @@ mod tests {
         let cache = DnsCache::new(optimistic());
         let first = request(1, "example.com.", RecordType::A);
         let fresh = response(&first, ResponseCode::NoError, Some(300));
-        cache.store(&first, &fresh).await;
+        let key = cache.key(&first).unwrap();
+        cache.store(&key, &fresh, "192.0.2.1(US)".into()).await;
 
-        let hit = cache.lookup_at(&first, later(100)).await.unwrap();
+        let hit = lookup_at(&cache, &first, later(100)).await.unwrap();
         assert!(!hit.stale);
         assert_eq!(hit.reply.answers()[0].ttl(), 200);
+        assert_eq!(&*hit.answers, "192.0.2.1(US)");
 
         let second = request(7, "example.com.", RecordType::A);
-        let hit = cache.lookup_at(&second, later(301)).await.unwrap();
+        let hit = lookup_at(&cache, &second, later(301)).await.unwrap();
         assert!(hit.stale);
+        assert_eq!(&*hit.answers, "192.0.2.1(US)");
         assert_eq!(hit.reply.id(), 7);
         assert_eq!(hit.reply.answers()[0].ttl(), 30);
         assert_eq!(hit.reply.answers()[0].data(), fresh.answers()[0].data());
@@ -667,12 +715,15 @@ mod tests {
     async fn test_optimistic_serves_negative_answers_stale_too() {
         let cache = DnsCache::new(optimistic());
         let missing = request(1, "missing.test.", RecordType::A);
-        cache
-            .store(&missing, &response(&missing, ResponseCode::NXDomain, None))
-            .await;
+        store(
+            &cache,
+            &missing,
+            &response(&missing, ResponseCode::NXDomain, None),
+        )
+        .await;
 
         // negative_ttl is 60
-        let hit = cache.lookup_at(&missing, later(61)).await.unwrap();
+        let hit = lookup_at(&cache, &missing, later(61)).await.unwrap();
         assert!(hit.stale);
         assert_eq!(hit.reply.response_code(), ResponseCode::NXDomain);
     }
@@ -681,27 +732,36 @@ mod tests {
     async fn test_optimistic_entry_past_max_age_is_a_miss() {
         let cache = DnsCache::new(optimistic());
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
         // optimistic_max_age is 3600, counted from expiry
-        assert!(cache.lookup_at(&first, later(300 + 3599)).await.is_some());
-        assert!(cache.lookup_at(&first, later(300 + 3601)).await.is_none());
+        assert!(lookup_at(&cache, &first, later(300 + 3599)).await.is_some());
+        assert!(lookup_at(&cache, &first, later(300 + 3601)).await.is_none());
     }
 
     #[tokio::test]
     async fn test_storing_a_refreshed_answer_makes_the_entry_fresh_again() {
         let cache = DnsCache::new(optimistic());
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(600)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(600)),
+        )
+        .await;
 
-        let hit = cache.lookup_at(&first, later(301)).await.unwrap();
+        let hit = lookup_at(&cache, &first, later(301)).await.unwrap();
         assert!(!hit.stale);
     }
 
@@ -712,11 +772,11 @@ mod tests {
         let first = request(1, "example.com.", RecordType::A);
         let mut validated = response(&first, ResponseCode::NoError, Some(300));
         validated.set_authentic_data(true);
-        cache.store(&first, &validated).await;
+        store(&cache, &first, &validated).await;
 
-        let fresh = cache.lookup_at(&first, later(100)).await.unwrap();
+        let fresh = lookup_at(&cache, &first, later(100)).await.unwrap();
         assert!(fresh.reply.authentic_data());
-        let stale = cache.lookup_at(&first, later(301)).await.unwrap();
+        let stale = lookup_at(&cache, &first, later(301)).await.unwrap();
         assert!(stale.stale);
         assert!(!stale.reply.authentic_data());
     }
@@ -729,28 +789,40 @@ mod tests {
             ..optimistic()
         });
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
-        cache
-            .store(&first, &response(&first, ResponseCode::NXDomain, None))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NXDomain, None),
+        )
+        .await;
 
-        assert!(cache.lookup_at(&first, later(301)).await.is_none());
+        assert!(lookup_at(&cache, &first, later(301)).await.is_none());
     }
 
     #[tokio::test]
     async fn test_servfail_keeps_the_stale_entry() {
         let cache = DnsCache::new(optimistic());
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
-        cache
-            .store(&first, &response(&first, ResponseCode::ServFail, None))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::ServFail, None),
+        )
+        .await;
 
-        assert!(cache.lookup_at(&first, later(301)).await.unwrap().stale);
+        assert!(lookup_at(&cache, &first, later(301)).await.unwrap().stale);
     }
 
     #[tokio::test]
@@ -762,15 +834,21 @@ mod tests {
             ..optimistic()
         });
         let first = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(1)))
-            .await;
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(1)),
+        )
+        .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(cache.lookup(&first).await.is_some());
+        assert!(lookup(&cache, &first).await.is_some());
     }
 
     #[tokio::test]
@@ -778,32 +856,35 @@ mod tests {
         // A plain answer has no RRSIGs, so it must not answer a client that asked for them.
         let cache = DnsCache::new(config());
         let plain = request(1, "example.com.", RecordType::A);
-        cache
-            .store(&plain, &response(&plain, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &plain,
+            &response(&plain, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
         let mut dnssec_ok = request(2, "example.com.", RecordType::A);
         let mut edns = Edns::new();
         edns.set_dnssec_ok(true);
         dnssec_ok.set_edns(edns);
-        assert!(cache.lookup(&dnssec_ok).await.is_none());
+        assert!(lookup(&cache, &dnssec_ok).await.is_none());
 
         let mut checking_disabled = request(3, "example.com.", RecordType::A);
         checking_disabled.set_checking_disabled(true);
-        assert!(cache.lookup(&checking_disabled).await.is_none());
+        assert!(lookup(&cache, &checking_disabled).await.is_none());
 
         let mut chaos = request(4, "example.com.", RecordType::A);
         chaos.queries_mut()[0].set_query_class(DNSClass::CH);
-        assert!(cache.lookup(&chaos).await.is_none());
+        assert!(lookup(&cache, &chaos).await.is_none());
 
         let mut no_recursion = request(5, "example.com.", RecordType::A);
         no_recursion.set_recursion_desired(false);
-        assert!(cache.lookup(&no_recursion).await.is_none());
+        assert!(lookup(&cache, &no_recursion).await.is_none());
 
         // EDNS without the DO bit asks the same question as no EDNS at all
         let mut plain_edns = request(6, "example.com.", RecordType::A);
         plain_edns.set_edns(Edns::new());
-        assert!(cache.lookup(&plain_edns).await.is_some());
+        assert!(lookup(&cache, &plain_edns).await.is_some());
     }
 
     #[tokio::test]
@@ -818,16 +899,30 @@ mod tests {
         };
         let cache = DnsCache::new(config());
         let first = with_subnet(1, "1.2.3.0/24");
-        cache
-            .store(&first, &response(&first, ResponseCode::NoError, Some(300)))
-            .await;
+        store(
+            &cache,
+            &first,
+            &response(&first, ResponseCode::NoError, Some(300)),
+        )
+        .await;
 
-        assert!(cache.lookup(&with_subnet(2, "1.2.3.0/24")).await.is_some());
-        assert!(cache.lookup(&with_subnet(3, "5.6.7.0/24")).await.is_none());
-        assert!(cache.lookup(&with_subnet(4, "1.2.0.0/16")).await.is_none());
         assert!(
-            cache
-                .lookup(&request(5, "example.com.", RecordType::A))
+            lookup(&cache, &with_subnet(2, "1.2.3.0/24"))
+                .await
+                .is_some()
+        );
+        assert!(
+            lookup(&cache, &with_subnet(3, "5.6.7.0/24"))
+                .await
+                .is_none()
+        );
+        assert!(
+            lookup(&cache, &with_subnet(4, "1.2.0.0/16"))
+                .await
+                .is_none()
+        );
+        assert!(
+            lookup(&cache, &request(5, "example.com.", RecordType::A))
                 .await
                 .is_none()
         );
@@ -839,41 +934,43 @@ mod tests {
         // An UPDATE's zone section looks like a question for the zone's SOA
         let mut update = request(1, "example.com.", RecordType::SOA);
         update.set_op_code(OpCode::Update);
-        cache
-            .store(&update, &response(&update, ResponseCode::NoError, None))
-            .await;
-        assert!(cache.lookup(&update).await.is_none());
+        store(
+            &cache,
+            &update,
+            &response(&update, ResponseCode::NoError, None),
+        )
+        .await;
+        assert!(lookup(&cache, &update).await.is_none());
         let soa = request(2, "example.com.", RecordType::SOA);
-        assert!(cache.lookup(&soa).await.is_none());
+        assert!(lookup(&cache, &soa).await.is_none());
 
         let mut two_questions = request(3, "example.com.", RecordType::A);
         two_questions.add_query(Query::query(
             Name::from_str("example.org.").unwrap(),
             RecordType::A,
         ));
-        cache
-            .store(
-                &two_questions,
-                &response(&two_questions, ResponseCode::NoError, Some(300)),
-            )
-            .await;
-        assert!(cache.lookup(&two_questions).await.is_none());
+        store(
+            &cache,
+            &two_questions,
+            &response(&two_questions, ResponseCode::NoError, Some(300)),
+        )
+        .await;
+        assert!(lookup(&cache, &two_questions).await.is_none());
         let first_only = request(4, "example.com.", RecordType::A);
-        assert!(cache.lookup(&first_only).await.is_none());
+        assert!(lookup(&cache, &first_only).await.is_none());
     }
 
     #[test]
     fn test_one_background_refresh_at_a_time_per_name_and_type() {
         let cache = DnsCache::new(optimistic());
-        let a = request(1, "example.com.", RecordType::A);
-        let aaaa = request(2, "example.com.", RecordType::AAAA);
+        let key = |id, name, query_type| cache.key(&request(id, name, query_type)).unwrap();
+        let a = key(1, "example.com.", RecordType::A);
+        let aaaa = key(2, "example.com.", RecordType::AAAA);
 
         let refresh = cache.start_refresh(&a).unwrap();
-        assert!(
-            cache
-                .start_refresh(&request(3, "EXAMPLE.com.", RecordType::A))
-                .is_none()
-        );
+        assert_eq!(refresh.key(), &a);
+        let same = key(3, "EXAMPLE.com.", RecordType::A);
+        assert!(cache.start_refresh(&same).is_none());
         assert!(cache.start_refresh(&aaaa).is_some());
 
         drop(refresh);

@@ -5,11 +5,12 @@ use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::collections::HashMap;
+use std::fmt::{self, Write};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use tokio::sync::watch;
-use tracing::{debug, info, trace, warn};
+use tracing::{Level, debug, info, trace, warn};
 
 use crate::cache::{CacheHit, CacheKey, DnsCache, RefreshGuard, reply_to};
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
@@ -159,9 +160,11 @@ impl Routes {
                 &mut clients,
                 connect,
             )?;
+            let rule_index = idx + 1; // 1-based for display
             rules.push(CompiledRule {
-                domains: DomainMatcher::new(&rule_domains(rule, loaded_domains)),
-                rule_index: idx + 1, // 1-based for display
+                domains: DomainMatcher::new(&rule_domains(rule, loaded_domains))
+                    .with_context(|| format!("Rule #{}", rule_index))?,
+                rule_index,
                 route,
             });
         }
@@ -189,16 +192,16 @@ impl Routes {
         })
     }
 
-    /// Pick the route for a query: the first matching rule, else the default.
-    fn select(&self, query_name: &str) -> (&Route, Option<MatchInfo>) {
-        self.match_domain_rules(query_name)
+    /// Pick the route for a query name passed through `normalize_name`: the first matching
+    /// rule, else the default.
+    fn select(&self, name: &str) -> (&Route, Option<MatchInfo>) {
+        self.match_domain_rules(name)
             .unwrap_or((&self.default, None))
     }
 
-    fn match_domain_rules(&self, query_name: &str) -> Option<(&Route, Option<MatchInfo>)> {
-        let name = normalize_name(query_name);
+    fn match_domain_rules(&self, name: &str) -> Option<(&Route, Option<MatchInfo>)> {
         self.rules.iter().find_map(|compiled| {
-            let hit = compiled.domains.matches(&name)?;
+            let hit = compiled.domains.matches(name)?;
             let info = MatchInfo {
                 match_type: hit.kind.to_string(),
                 matched_value: hit.value.to_string(),
@@ -372,24 +375,35 @@ enum Joined<'a> {
     Follow(watch::Receiver<Option<Forwarded>>),
 }
 
-/// The leading query of one cache key, until dropped. Followers still waiting when it
-/// is dropped without `finish` (its task was cancelled or panicked) get no outcome.
+/// The leading query of one cache key, until `finish` or drop. Followers still waiting
+/// when it is dropped without `finish` (its task was cancelled or panicked) get no outcome.
 struct Leading<'a> {
     in_flight: &'a InFlight,
     key: CacheKey,
     outcome: watch::Sender<Option<Forwarded>>,
+    /// `finish` took the key out of `in_flight`, where a new leading query may have put it
+    /// again since
+    key_removed: bool,
 }
 
 impl Leading<'_> {
-    /// Hand `forwarded` to every follower.
-    fn finish(self, forwarded: Forwarded) {
-        self.outcome.send_replace(Some(forwarded));
+    /// Stop taking followers and hand each one the outcome `forwarded` makes. A copy is
+    /// made only when someone follows, which most leading queries never have.
+    fn finish(&mut self, forwarded: impl FnOnce() -> Forwarded) {
+        // Once the key is out, no query can follow: the receivers left are all followers.
+        lock(self.in_flight).remove(&self.key);
+        self.key_removed = true;
+        if !self.outcome.is_closed() {
+            self.outcome.send_replace(Some(forwarded()));
+        }
     }
 }
 
 impl Drop for Leading<'_> {
     fn drop(&mut self) {
-        lock(self.in_flight).remove(&self.key);
+        if !self.key_removed {
+            lock(self.in_flight).remove(&self.key);
+        }
     }
 }
 
@@ -457,7 +471,7 @@ impl Router {
                       stale: bool,
                       coalesced: bool,
                       rcode: ResponseCode,
-                      answers: &[String],
+                      answers: Option<&Arc<str>>,
                       error: Option<String>| {
             if let Some(log) = &self.query_log {
                 log.record(QueryRecord {
@@ -470,21 +484,22 @@ impl Router {
                     stale,
                     coalesced,
                     rcode: format!("{:?}", rcode),
-                    answers: answers.join(", "),
+                    answers: answers.cloned().unwrap_or_default(),
                     error,
                     duration_ms: elapsed_ms(started),
                 });
             }
         };
 
-        let serve_hit = |hit: CacheHit| {
-            let answers = self.describe_answers(&hit.reply);
+        let key = self.cache.key(request);
+
+        let serve_hit = |hit: CacheHit, key: &CacheKey| {
             info!(
                 "{} {:?} [{}] => {}",
                 query_name.trim_end_matches('.'),
                 query_type,
                 if hit.stale { "STALE" } else { "CACHE" },
-                result_text(&hit.reply, &answers)
+                result_text(&hit.reply, &hit.answers)
             );
             record(
                 None,
@@ -492,11 +507,11 @@ impl Router {
                 hit.stale,
                 false,
                 hit.reply.response_code(),
-                &answers,
+                Some(&hit.answers),
                 None,
             );
             if hit.stale
-                && let Some(refresh) = self.cache.start_refresh(request)
+                && let Some(refresh) = self.cache.start_refresh(key)
             {
                 let router = self.clone();
                 let request = request.clone();
@@ -505,7 +520,7 @@ impl Router {
             }
             hit.reply
         };
-        let log_coalesced = |result: &str| {
+        let log_coalesced = |result: &dyn fmt::Display| {
             info!(
                 "{} {:?} [COALESCED] => {}",
                 query_name.trim_end_matches('.'),
@@ -514,16 +529,18 @@ impl Router {
             );
         };
 
-        if let Some(hit) = self.cache.lookup(request).await {
-            return Ok(serve_hit(hit));
+        if let Some(key) = &key
+            && let Some(hit) = self.cache.lookup(key, request).await
+        {
+            return Ok(serve_hit(hit, key));
         }
 
-        let (forwarded, coalesced) = match self.join_in_flight(request) {
+        let (forwarded, coalesced) = match self.join_in_flight(key) {
             Joined::Follow(outcome) => match leader_outcome(outcome).await {
                 Some(forwarded) => (forwarded, true),
                 None => {
                     let error = "the leading query ended without an answer";
-                    log_coalesced("ServFail");
+                    log_coalesced(&"ServFail");
                     let rcode = ResponseCode::ServFail;
                     record(
                         None,
@@ -531,30 +548,41 @@ impl Router {
                         false,
                         true,
                         rcode,
-                        &[],
+                        None,
                         Some(error.to_string()),
                     );
                     anyhow::bail!(error);
                 }
             },
-            Joined::Alone => (self.forward(request, query, Origin::Client).await, false),
-            Joined::Lead(leading) => {
+            Joined::Alone => {
+                let name = normalize_name(query_name.as_str());
+                let forwarded = self
+                    .forward(request, query, &query_name, &name, Origin::Client)
+                    .await;
+                (forwarded, false)
+            }
+            Joined::Lead(mut leading) => {
                 // The query this one missed the cache behind may have finished since
-                if let Some(hit) = self.cache.look_again(request).await {
-                    let answers = self.describe_answers(&hit.reply);
-                    leading.finish(Forwarded::Answered {
+                if let Some(hit) = self.cache.look_again(&leading.key, request).await {
+                    leading.finish(|| Forwarded::Answered {
                         by: AnsweredBy::Cache { stale: hit.stale },
                         response: hit.reply.clone(),
-                        answers,
+                        answers: hit.answers.clone(),
                     });
-                    return Ok(serve_hit(hit));
+                    return Ok(serve_hit(hit, &leading.key));
                 }
-                let forwarded = self.forward(request, query, Origin::Client).await;
-                if let Forwarded::Answered { response, .. } = &forwarded {
+                let key = &leading.key;
+                let forwarded = self
+                    .forward(request, query, &query_name, key.name(), Origin::Client)
+                    .await;
+                if let Forwarded::Answered {
+                    response, answers, ..
+                } = &forwarded
+                {
                     // Before the followers go, so a query arriving after them hits the cache
-                    self.cache.store(request, response).await;
+                    self.cache.store(key, response, answers.clone()).await;
                 }
-                leading.finish(forwarded.share());
+                leading.finish(|| forwarded.share());
                 (forwarded, false)
             }
         };
@@ -574,12 +602,12 @@ impl Router {
                     AnsweredBy::Upstream(route) => (Some(route), false, false),
                     AnsweredBy::Cache { stale } => (None, true, stale),
                 };
-                record(route, cached, stale, coalesced, rcode, &answers, None);
+                record(route, cached, stale, coalesced, rcode, Some(&answers), None);
                 Ok(reply)
             }
             Forwarded::RateLimited(route) => {
                 if coalesced {
-                    log_coalesced("ServFail");
+                    log_coalesced(&"ServFail");
                 }
                 let error =
                     "rate limit used up on every upstream of the fallback chain".to_string();
@@ -590,14 +618,14 @@ impl Router {
                     false,
                     coalesced,
                     rcode,
-                    &[],
+                    None,
                     Some(error),
                 );
                 Ok(error_response(request, ResponseCode::ServFail))
             }
             Forwarded::Failed(route, e) => {
                 if coalesced {
-                    log_coalesced("ServFail");
+                    log_coalesced(&"ServFail");
                 }
                 let error = format!("{:#}", e);
                 let rcode = ResponseCode::ServFail;
@@ -607,7 +635,7 @@ impl Router {
                     false,
                     coalesced,
                     rcode,
-                    &[],
+                    None,
                     Some(error),
                 );
                 Err(e)
@@ -615,10 +643,10 @@ impl Router {
         }
     }
 
-    /// Join the client queries for `request`'s cache key being asked upstream: lead
-    /// them when there are none, else follow. Only with the cache on.
-    fn join_in_flight(&self, request: &Message) -> Joined<'_> {
-        let Some(key) = DnsCache::make_key(request).filter(|_| self.cache.is_enabled()) else {
+    /// Join the client queries with cache key `key` being asked upstream: lead them when
+    /// there are none, else follow. Only with a key, which the cache gives only when on.
+    fn join_in_flight(&self, key: Option<CacheKey>) -> Joined<'_> {
+        let Some(key) = key else {
             return Joined::Alone;
         };
         let mut in_flight = lock(&self.in_flight);
@@ -631,20 +659,28 @@ impl Router {
             in_flight: &self.in_flight,
             key,
             outcome,
+            key_removed: false,
         })
     }
 
     /// Ask the upstreams again about a query a stale answer was given for, and cache the
-    /// answer. On failure the stale entry stays; `_refresh` marks this refresh as running.
-    async fn refresh(&self, request: &Message, query: &Query, _refresh: RefreshGuard) {
-        match self.forward(request, query, Origin::Refresh).await {
-            Forwarded::Answered { response, .. } => self.cache.store(request, &response).await,
+    /// answer. On failure the stale entry stays; `refresh` marks this refresh as running.
+    async fn refresh(&self, request: &Message, query: &Query, refresh: RefreshGuard) {
+        let key = refresh.key();
+        let query_name = query.name().to_string();
+        let forwarded = self
+            .forward(request, query, &query_name, key.name(), Origin::Refresh)
+            .await;
+        match forwarded {
+            Forwarded::Answered {
+                response, answers, ..
+            } => self.cache.store(key, &response, answers).await,
             // Logged by forward, at debug like any rate-limited query
             Forwarded::RateLimited(_) => {}
             Forwarded::Failed(route, e) => {
                 warn!(
                     "[REFRESH] {} {:?} -> {} failed, keeping the stale answer: {:#}",
-                    query.name().to_string().trim_end_matches('.'),
+                    query_name.trim_end_matches('.'),
                     query.query_type(),
                     route.upstream,
                     e
@@ -655,8 +691,16 @@ impl Router {
 
     /// Route `request`, whose question is `query`, and ask its upstream, overflowing along
     /// the fallback chain and asking again for the GeoIP check; logs each answer it gets.
-    async fn forward(&self, request: &Message, query: &Query, origin: Origin) -> Forwarded {
-        let query_name = query.name().to_string();
+    /// `query_name` is the name as asked, for the log; `name` the one passed through
+    /// `normalize_name`, for the rules.
+    async fn forward(
+        &self,
+        request: &Message,
+        query: &Query,
+        query_name: &str,
+        name: &str,
+        origin: Origin,
+    ) -> Forwarded {
         let query_type = query.query_type();
 
         // Every rate limit along the route's fallback chain is used up: SERVFAIL without
@@ -675,7 +719,7 @@ impl Router {
             })
         };
 
-        let (route, match_info) = self.routes.select(&query_name);
+        let (route, match_info) = self.routes.select(name);
         let rule_index = match_info.as_ref().map(|m| m.rule_index as u32);
         let matched = match_info
             .as_ref()
@@ -688,19 +732,33 @@ impl Router {
             Ok(response) => response,
             Err(e) => return Forwarded::Failed(route_record, e),
         };
-        let mut answers = self.describe_answers(&response);
+        // Countries are looked up for the description and for the GeoIP check, which only
+        // a default-route answer gets.
+        let check = self
+            .routes
+            .geoip_check
+            .as_ref()
+            .filter(|_| match_info.is_none());
+        let described = self.answers_are_read();
+        let located = if described || check.is_some() {
+            self.answer_countries(&response)
+        } else {
+            Vec::new()
+        };
+        let mut answers = if described {
+            describe_answers(&located)
+        } else {
+            Arc::default()
+        };
 
-        if match_info.is_none()
-            && let Some(check) = &self.routes.geoip_check
-            && none_in_country(&extract_response_ips(&response), |ip| {
-                self.geoip.is_country(ip, &check.country)
-            })
+        if let Some(check) = check
+            && none_in_country(&located, &check.country)
             // The check's chain may lead to where this answer came from; then it stands.
             && let Some(checked) = check.route.take_unless_reaching(taken)
         {
             log_answer(
                 origin,
-                &query_name,
+                query_name,
                 query_type,
                 &route_record,
                 &response,
@@ -715,12 +773,14 @@ impl Router {
                 Ok(response) => response,
                 Err(e) => return Forwarded::Failed(route_record, e),
             };
-            answers = self.describe_answers(&response);
+            if described {
+                answers = describe_answers(&self.answer_countries(&response));
+            }
         }
 
         log_answer(
             origin,
-            &query_name,
+            query_name,
             query_type,
             &route_record,
             &response,
@@ -739,16 +799,36 @@ impl Router {
         self.cache.stats()
     }
 
-    /// The response's A/AAAA addresses with their countries, as `ip(CC)`.
-    fn describe_answers(&self, response: &Message) -> Vec<String> {
+    /// Whether anything reads the description of an answer: the routing log line (and a
+    /// cache hit's, which reuses it) or the query log. Without a reader it is left empty.
+    fn answers_are_read(&self) -> bool {
+        tracing::enabled!(Level::INFO) || self.query_log.is_some()
+    }
+
+    /// The response's A/AAAA addresses, each with its country when GeoIP knows it.
+    fn answer_countries(&self, response: &Message) -> Vec<Located<'_>> {
         extract_response_ips(response)
             .into_iter()
-            .map(|ip| {
-                let country = self.geoip.lookup_country(ip).unwrap_or("??");
-                format!("{}({})", ip, country)
-            })
+            .map(|ip| (ip, self.geoip.lookup_country(ip)))
             .collect()
     }
+}
+
+/// An answer's address and its country code, when GeoIP knows it.
+type Located<'a> = (IpAddr, Option<&'a str>);
+
+/// Addresses as logged, `ip(CC), ...` (`??` for an unknown country); empty when there are
+/// none.
+fn describe_answers(located: &[Located]) -> Arc<str> {
+    let mut text = String::new();
+    for (ip, country) in located {
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        // Writing to a String cannot fail
+        let _ = write!(text, "{}({})", ip, country.unwrap_or("??"));
+    }
+    text.into()
 }
 
 /// Who a query is forwarded for: a client waiting for the answer, or a background refresh
@@ -784,8 +864,8 @@ enum Forwarded {
     Answered {
         by: AnsweredBy,
         response: Message,
-        /// The response's addresses as logged, `ip(CC)`
-        answers: Vec<String>,
+        /// The response's addresses as logged, `ip(CC), ...`
+        answers: Arc<str>,
     },
     /// Every rate limit along the chain was used up, so no upstream was asked
     RateLimited(RouteRecord),
@@ -835,9 +915,12 @@ fn describe_route(
     }
 }
 
-/// Whether a GeoIP check asks again: the answer has addresses and none is in the country.
-fn none_in_country(ips: &[IpAddr], in_country: impl Fn(IpAddr) -> bool) -> bool {
-    !ips.is_empty() && !ips.iter().any(|&ip| in_country(ip))
+/// Whether a GeoIP check asks again: the answer has addresses and none is in `country`.
+fn none_in_country(located: &[Located], country: &str) -> bool {
+    !located.is_empty()
+        && !located
+            .iter()
+            .any(|(_, code)| code.is_some_and(|code| code.eq_ignore_ascii_case(country)))
 }
 
 /// Log where a query went and what came back, as
@@ -850,8 +933,11 @@ fn log_answer(
     query_type: RecordType,
     route: &RouteRecord,
     response: &Message,
-    answers: &[String],
+    answers: &str,
 ) {
+    if !tracing::enabled!(Level::INFO) {
+        return;
+    }
     let label = match (route.rule_index, route.matched.as_deref()) {
         (Some(index), Some(matched)) => format!("rule#{} {}", index, matched),
         (None, Some(matched)) => format!("default {}", matched),
@@ -876,11 +962,23 @@ fn log_answer(
 }
 
 /// The part of a log line after `=>`: the answers, or the response code when there are none.
-fn result_text(response: &Message, answers: &[String]) -> String {
-    if answers.is_empty() {
-        format!("{:?}", response.response_code())
-    } else {
-        answers.join(", ")
+/// Formatted only when the line is written.
+fn result_text<'a>(response: &'a Message, answers: &'a str) -> ResultText<'a> {
+    ResultText { response, answers }
+}
+
+struct ResultText<'a> {
+    response: &'a Message,
+    answers: &'a str,
+}
+
+impl fmt::Display for ResultText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.answers.is_empty() {
+            write!(f, "{:?}", self.response.response_code())
+        } else {
+            f.write_str(self.answers)
+        }
     }
 }
 
@@ -1004,7 +1102,7 @@ upstream = "check"
     ) -> (String, Option<String>, Option<usize>) {
         let mut message = Message::new();
         message.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        let (route, info) = routes.select(name);
+        let (route, info) = routes.select(&normalize_name(name));
         route.query(message).await.unwrap();
         let (label, sent) = seen.lock().unwrap().pop().unwrap();
         let ecs = extract_edns_client_subnet(&sent)
@@ -1066,7 +1164,7 @@ upstream = "check"
         message.set_edns(edns);
 
         routes
-            .select("unmatched.test.")
+            .select(&normalize_name("unmatched.test."))
             .0
             .query(message)
             .await
@@ -1129,7 +1227,7 @@ upstream = "spare"
     /// Where each of `count` queries for `name` goes: the client label, or `None` when
     /// every rate limit on the chain is used up.
     fn take_many(routes: &Routes, name: &str, count: usize) -> Vec<Option<String>> {
-        let (route, _) = routes.select(name);
+        let (route, _) = routes.select(&normalize_name(name));
         (0..count)
             .map(|_| route.take().map(|r| r.endpoint.client.name().to_string()))
             .collect()
@@ -1170,7 +1268,7 @@ upstream = "b"
     /// upstream answered first and what the check does ("ask <upstream>", "rate limited",
     /// or "keep" when it would repeat the first query).
     fn check_once(routes: &Routes) -> (String, String) {
-        let (route, _) = routes.select("other.test.");
+        let (route, _) = routes.select(&normalize_name("other.test."));
         let taken = route.take().unwrap();
         let check = &routes.geoip_check.as_ref().unwrap().route;
         let step = match check.take_unless_reaching(taken) {
@@ -1239,7 +1337,7 @@ upstream = "b"
     async fn test_overflow_uses_the_fallback_upstreams_own_proxy_and_ecs() {
         let (routes, _, seen) = compile(RATE_LIMIT_CONFIG);
         take_many(&routes, "proxied.test.", 2);
-        let (route, _) = routes.select("proxied.test.");
+        let (route, _) = routes.select(&normalize_name("proxied.test."));
         let taken = route.take().unwrap();
         let record = describe_route(route, taken, Some(2), None);
         assert_eq!(
@@ -1441,8 +1539,135 @@ upstream = "up"
         for r in &records {
             let route = r.route.as_ref().unwrap();
             assert_eq!((route.upstream.as_str(), route.rule_index), ("up", None));
-            assert_eq!(r.answers, "93.184.215.14(??)");
+            assert_eq!(&*r.answers, "93.184.215.14(??)");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_cache_hit_records_the_answers_of_the_query_it_was_stored_by() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, true, None);
+        upstream.gate.add_permits(1);
+
+        for id in 1..=2 {
+            router
+                .resolve(&request(id, "hit.test."), [10, 0, 0, 1].into())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(upstream.calls(), 1);
+        let records: Vec<QueryRecord> = records.try_iter().collect();
+        let cached: Vec<bool> = records.iter().map(|r| r.cached).collect();
+        assert_eq!(cached, [false, true]);
+        for r in &records {
+            assert_eq!(&*r.answers, "93.184.215.14(??)");
+        }
+        // Both records share the one text kept with the cache entry, not copies of it
+        assert!(Arc::ptr_eq(&records[0].answers, &records[1].answers));
+    }
+
+    fn joined_lead(joined: Joined<'_>) -> Leading<'_> {
+        match joined {
+            Joined::Lead(leading) => leading,
+            _ => panic!("expected to lead"),
+        }
+    }
+
+    #[test]
+    fn test_a_finished_leading_query_takes_no_followers_and_leaves_the_next_leader_alone() {
+        let upstream = GatedUpstream::new(false);
+        let (router, _records) = gated_router(&upstream, true, None);
+        let key = || router.cache.key(&request(1, "lead.test.")).unwrap();
+        let failed = || {
+            Forwarded::RateLimited(describe_route(
+                &router.routes.default,
+                &router.routes.default,
+                None,
+                None,
+            ))
+        };
+
+        let mut first = joined_lead(router.join_in_flight(Some(key())));
+        let Joined::Follow(mut follower) = router.join_in_flight(Some(key())) else {
+            panic!("expected to follow");
+        };
+        first.finish(failed);
+        assert!(matches!(
+            *follower.borrow_and_update(),
+            Some(Forwarded::RateLimited(_))
+        ));
+
+        // Finished: the next query leads, and dropping the first leaves its entry alone
+        let mut second = joined_lead(router.join_in_flight(Some(key())));
+        drop(first);
+        assert!(lock(&router.in_flight).contains_key(&key()));
+
+        // No follower: nothing is handed out, and the entry is gone
+        second.finish(|| panic!("no follower to copy the outcome for"));
+        assert!(second.outcome.borrow().is_none());
+        assert!(lock(&router.in_flight).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_with_no_log_reading_answers_the_geoip_check_still_asks_again() {
+        let config = Config::parse(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[upstreams.first]
+type = "doh"
+url = "https://first.invalid/dns-query"
+
+[upstreams.check]
+type = "doh"
+url = "https://check.invalid/dns-query"
+
+[default]
+upstream = "first"
+
+[default.geoip_check]
+country = "CN"
+upstream = "check"
+"#,
+        )
+        .unwrap();
+        let (first, check) = (GatedUpstream::new(false), GatedUpstream::new(false));
+        first.gate.add_permits(1);
+        check.gate.add_permits(1);
+        let mut connect = |label: String, _: &UpstreamConfig, _: Option<&ProxyConfig>| {
+            let upstream = if label.starts_with("check") {
+                &check
+            } else {
+                &first
+            };
+            Ok(upstream.clone() as Arc<dyn UpstreamClient>)
+        };
+        let router = Arc::new(Router {
+            routes: Routes::compile(&config, Vec::new(), &mut connect).unwrap(),
+            geoip: Arc::new(GeoIpLookup::empty()),
+            cache: DnsCache::new(config.cache.clone()),
+            query_log: None,
+            in_flight: InFlight::default(),
+        });
+        // No subscriber in this test, so no log line reads the answers either
+        assert!(!router.answers_are_read());
+
+        for id in 1..=2 {
+            let reply = router
+                .resolve(&request(id, "geo.test."), [10, 0, 0, 1].into())
+                .await
+                .unwrap();
+            assert_eq!(reply.answers().len(), 1);
+        }
+
+        // The first answer's address has no known country, so the check asked again; the
+        // second query was a cache hit
+        assert_eq!((first.calls(), check.calls()), (1, 1));
     }
 
     #[tokio::test]
@@ -1579,12 +1804,13 @@ upstream = "up"
 
     #[test]
     fn test_geoip_check_asks_again_only_when_no_address_is_in_the_country() {
-        let cn: IpAddr = "223.5.5.5".parse().unwrap();
-        let us: IpAddr = "8.8.8.8".parse().unwrap();
-        let in_cn = |ip: IpAddr| ip == cn;
-        assert!(none_in_country(&[us], in_cn));
-        assert!(!none_in_country(&[us, cn], in_cn));
-        assert!(!none_in_country(&[cn], in_cn));
-        assert!(!none_in_country(&[], in_cn));
+        let cn = ("223.5.5.5".parse().unwrap(), Some("cn"));
+        let us = ("8.8.8.8".parse().unwrap(), Some("US"));
+        let unknown = ("192.0.2.1".parse().unwrap(), None);
+        assert!(none_in_country(&[us], "CN"));
+        assert!(none_in_country(&[unknown], "CN"));
+        assert!(!none_in_country(&[us, cn], "CN"));
+        assert!(!none_in_country(&[cn], "CN"));
+        assert!(!none_in_country(&[], "CN"));
     }
 }

@@ -8,7 +8,7 @@ use socket2::{Domain, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
@@ -190,13 +190,21 @@ async fn handle_udp_query(
     Ok(())
 }
 
-/// Handle a TCP DNS connection (may contain multiple queries)
+/// Handle a TCP DNS connection (may contain multiple queries). Reads are buffered, so
+/// queries a client sends back to back come in with one read, and a reply goes out in one
+/// write with its length (one larger than the 8 KiB buffer takes two).
 async fn handle_tcp_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     src: SocketAddr,
     router: &Arc<Router>,
 ) -> Result<()> {
     debug!("TCP connection from {}", src);
+    // A reply must not wait for the client to acknowledge the previous one. Only a
+    // client that already reset the connection makes this fail; reading it ends it.
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!("Could not set TCP_NODELAY for {}: {}", src, e);
+    }
+    let mut stream = BufStream::new(stream);
 
     while let Some(data) = read_tcp_query(&mut stream, src, TCP_IDLE_TIMEOUT).await? {
         let Some(response_bytes) = answer(&data, Transport::Tcp, async |request| {
@@ -210,6 +218,7 @@ async fn handle_tcp_connection(
 
         stream.write_all(&len_bytes).await?;
         stream.write_all(&response_bytes).await?;
+        stream.flush().await?;
 
         debug!(
             "Sent TCP response to {} ({} bytes)",

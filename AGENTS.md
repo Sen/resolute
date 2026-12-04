@@ -4,7 +4,7 @@ Resolute is a DNS proxy written in Rust. It listens on UDP and TCP (IPv4 and IPv
 
 ## Layout
 
-- `src/main.rs`: CLI (clap), config loading, startup. `src/log_writer.rs`: the buffered log output (info lines are flushed every 100 ms, warnings at once).
+- `src/main.rs`: CLI (clap), config loading, startup. `src/log_writer.rs`: the buffered log output (info lines are flushed every 100 ms or once 4 MiB are waiting, warnings at once; an info line waits on stdout only when it fills the buffer past 4 MiB, which holds back the query that wrote it).
 - `src/server.rs`: UDP and TCP listeners, one per listen address.
 - `src/router.rs`: rule matching and upstream selection, plus the per-query log line.
 - `src/upstream/`: `mod.rs` holds the upstream trait; `doh.rs` (reqwest) and `dot.rs` (tokio-rustls) implement it.
