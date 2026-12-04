@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hickory_proto::op::{Message, OpCode};
+use bytes::Bytes;
+use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
 use reqwest::{Client, Response, StatusCode};
 use std::time::Duration;
@@ -66,10 +67,8 @@ impl DohClient {
             .context("DOH GET request failed")
     }
 
-    /// Send query using POST method (RFC 8484)
-    async fn send_post(&self, message: &Message) -> Result<Response> {
-        let wire_format = message.to_vec()?;
-
+    /// Send a message using POST method (RFC 8484)
+    async fn send_post(&self, wire_format: Vec<u8>) -> Result<Response> {
         trace!(
             "DOH POST request to {} ({} bytes)",
             self.url,
@@ -96,15 +95,20 @@ const POST_REJECTED: [StatusCode; 3] = [
 
 /// The DNS message in a DoH reply, or an error for any non-success status.
 async fn read_message(response: Response) -> Result<Message> {
+    let body = read_body(response).await?;
+    Message::from_bytes(&body).context("Failed to parse DOH response")
+}
+
+/// The body of a DoH reply, or an error for any non-success status.
+async fn read_body(response: Response) -> Result<Bytes> {
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("DOH server returned error status: {}", status);
     }
-    let body = response
+    response
         .bytes()
         .await
-        .context("Failed to read DOH response body")?;
-    Message::from_bytes(&body).context("Failed to parse DOH response")
+        .context("Failed to read DOH response body")
 }
 
 #[async_trait]
@@ -118,11 +122,9 @@ impl UpstreamClient for DohClient {
 
         // POST first (more reliable for larger queries). GET only when the server rejects
         // the method: retrying a timeout or a 429 would send the query twice on one
-        // rate-limit token, to a server that may already be throttling us. Never for a
-        // non-standard query such as an UPDATE: a GET may be cached, replayed, or logged
-        // with the whole message, signature included, in its URL.
-        let response = self.send_post(&message).await?;
-        if message.op_code() == OpCode::Query && POST_REJECTED.contains(&response.status()) {
+        // rate-limit token, to a server that may already be throttling us.
+        let response = self.send_post(message.to_vec()?).await?;
+        if POST_REJECTED.contains(&response.status()) {
             debug!(
                 "[{}] DOH server rejected POST with {}, trying GET",
                 self.name,
@@ -133,6 +135,14 @@ impl UpstreamClient for DohClient {
         read_message(response).await
     }
 
+    /// POST only: a GET may be cached, replayed, or logged with the whole message,
+    /// signature included, in its URL.
+    async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>> {
+        debug!("[{}] DOH relay of a {}-byte message", self.name, wire.len());
+        let response = self.send_post(wire).await?;
+        Ok(read_body(response).await?.to_vec())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -141,7 +151,7 @@ impl UpstreamClient for DohClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
     use std::sync::{Arc, Mutex};
 
@@ -197,13 +207,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_an_update_whose_post_is_rejected_is_not_sent_by_get() {
+    async fn test_a_relayed_message_whose_post_is_rejected_is_not_sent_by_get() {
         let (url, seen) = fake_server(StatusCode::METHOD_NOT_ALLOWED).await;
         let client = DohClient::new("fake".to_string(), url).unwrap();
         let mut update = create_test_query("example.com.");
         update.set_op_code(OpCode::Update);
 
-        let err = client.query(update).await.unwrap_err();
+        let err = client.relay(update.to_vec().unwrap()).await.unwrap_err();
 
         assert!(err.to_string().contains("405"), "{err}");
         assert_eq!(*seen.lock().unwrap(), ["POST"]);

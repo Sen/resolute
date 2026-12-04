@@ -22,6 +22,11 @@ pub trait UpstreamClient: Send + Sync {
     /// Send a DNS query and receive a response
     async fn query(&self, message: Message) -> Result<Message>;
 
+    /// Send `wire`, a message exactly as a client sent it, once, and return the reply
+    /// exactly as received. For a non-standard query, such as a signed UPDATE: re-encoding
+    /// could change the bytes its signature covers, and a resend could apply it twice.
+    async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>>;
+
     /// Get the name/identifier of this upstream
     #[allow(dead_code)]
     fn name(&self) -> &str;

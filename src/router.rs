@@ -1,9 +1,9 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::RecordType;
+use hickory_proto::op::{Header, Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::EdnsCode;
+use hickory_proto::serialize::binary::BinDecodable;
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::net::IpAddr;
@@ -93,12 +93,7 @@ impl Route {
     /// Attach this route's ECS (the only place ECS is added) and send the query. The
     /// client's DNS Cookie is dropped: it belongs to the client and Resolute, and an
     /// upstream echoing it would put one client's cookie in an answer shared with others.
-    /// A non-standard query, such as an UPDATE, keeps the EDNS options the client sent: a
-    /// TSIG or SIG(0) signature covers them, and its answer is never shared.
     async fn query(&self, mut message: Message) -> Result<Message> {
-        if message.op_code() != OpCode::Query {
-            return self.endpoint.client.query(message).await;
-        }
         if let Some(edns) = message.extensions_mut() {
             edns.options_mut().remove(EdnsCode::Cookie);
         }
@@ -629,16 +624,7 @@ impl Router {
                 response,
                 answers,
             } => {
-                // A non-standard query's reply goes back as the upstream sent it but for
-                // its ID: it may leave its zone section empty (RFC 2136 3.8), and a TSIG
-                // or SIG(0) signature covers the rest (TSIG keeps the original ID).
-                let reply = if request.op_code() == OpCode::Query {
-                    reply_to(response, request)
-                } else {
-                    let mut response = response;
-                    response.set_id(request.id());
-                    response
-                };
+                let reply = reply_to(response, request);
                 if coalesced {
                     log_coalesced(&result_text(&reply, &answers));
                 }
@@ -693,6 +679,104 @@ impl Router {
                 Err(e)
             }
         }
+    }
+
+    /// Relay a non-standard query, such as an UPDATE, that a client sent as `wire` (parsed
+    /// as `request`), and record it in the query log. Its zone picks the route, as a
+    /// query's name does, and upstreams over their rate limit are passed over. The first
+    /// upstream it is sent to is the only one, since it may have applied the change. The
+    /// bytes go out as the client sent them and the reply comes back as received but for
+    /// its ID, so a TSIG or SIG(0) signature on either stays valid: no ECS, no cache, no
+    /// GeoIP check. It is logged with its opcode, such as `Update`, in place of a type.
+    /// A message with no zone to route by, such as a DSO one, gets NOTIMP.
+    pub async fn relay(&self, request: &Message, wire: &[u8], client: IpAddr) -> Result<Vec<u8>> {
+        let started = Instant::now();
+        let time_ms = now_ms();
+        let Some(zone) = request.queries().first() else {
+            debug!("{:?} message without a zone => NotImp", request.op_code());
+            return Ok(error_response(request, ResponseCode::NotImp).to_vec()?);
+        };
+        let zone_name = zone.name().to_string();
+        let kind = request.op_code();
+
+        let (order, match_info) = self.routes.select(&normalize_name(&zone_name));
+        let (earlier, last) = order.all();
+        let mut passed_over = Vec::new();
+        let mut taken = None;
+        for route in earlier {
+            if route.try_acquire() {
+                taken = Some(route);
+                break;
+            }
+            passed_over.push(format!("{}: rate limited", route.upstream_name));
+        }
+        let taken = taken.or_else(|| last.try_acquire().then_some(last));
+        let route = taken.unwrap_or(last);
+        let route_record = RouteRecord {
+            rule_index: match_info.as_ref().map(|m| m.rule_index as u32),
+            matched: match_info
+                .as_ref()
+                .map(|m| format!("{}:{}", m.match_type, m.matched_value)),
+            upstream: route.upstream_name.clone(),
+            proxy: route.proxy_name.clone(),
+            ecs: None,
+            passed_over: (!passed_over.is_empty()).then(|| passed_over.join(", ")),
+            rate_limited: taken.is_none(),
+        };
+
+        // Only the header is read: the reply goes back whatever the rest holds
+        let replied = match taken {
+            Some(route) => Some(
+                async {
+                    let reply = route.endpoint.client.relay(wire.to_vec()).await?;
+                    let header = Header::from_bytes(&reply).context("Reply too short")?;
+                    anyhow::Ok((reply, header.response_code()))
+                }
+                .await,
+            ),
+            None => None,
+        };
+        let (result, rcode, error) = match replied {
+            Some(Ok((mut reply, rcode))) => {
+                reply[..2].copy_from_slice(&request.id().to_be_bytes());
+                let mut shown = Message::new();
+                shown.set_response_code(rcode);
+                log_answer(Origin::Client, &zone_name, kind, &route_record, &shown, "");
+                (Ok(reply), rcode, None)
+            }
+            Some(Err(e)) => {
+                let error = format!("{e:#}");
+                (Err(e), ResponseCode::ServFail, Some(error))
+            }
+            None => {
+                debug!(
+                    "{} {:?} -> every upstream up to {} is over its rate limit => ServFail",
+                    zone_name.trim_end_matches('.'),
+                    kind,
+                    route.upstream_name
+                );
+                let reply = error_response(request, ResponseCode::ServFail).to_vec()?;
+                let error = "rate limit used up on every upstream in the order".to_string();
+                (Ok(reply), ResponseCode::ServFail, Some(error))
+            }
+        };
+        if let Some(log) = &self.query_log {
+            log.record(QueryRecord {
+                time_ms,
+                client: client.to_canonical(),
+                name: normalize_name(&zone_name),
+                query_type: format!("{:?}", kind),
+                route: Some(Arc::new(route_record)),
+                cached: false,
+                stale: false,
+                coalesced: false,
+                rcode: format!("{:?}", rcode),
+                answers: Arc::default(),
+                error,
+                duration_ms: elapsed_ms(started),
+            });
+        }
+        result
     }
 
     /// Join the client queries with cache key `key` being asked upstream: lead them when
@@ -804,19 +888,8 @@ impl Router {
         let matched = match_info
             .as_ref()
             .map(|m| format!("{}:{}", m.match_type, m.matched_value));
-        // Only a standard query is safe to send twice. Anything else, such as an UPDATE,
-        // goes to the first upstream it is sent to alone, with no failover and no GeoIP
-        // check: that upstream may have applied the change, and another must not apply it
-        // again. Upstreams over their rate limit are still passed over, as nothing is sent.
-        let is_query = request.op_code() == OpCode::Query;
-        let asked = self
-            .ask(order.all(), true, is_query, request, &log_miss)
-            .await;
+        let asked = self.ask(order.all(), true, request, &log_miss).await;
         let mut route_record = describe_route(&asked, rule_index, matched);
-        if !is_query {
-            // `Route::query` sends no ECS with it
-            route_record.ecs = None;
-        }
         let taken = asked.route;
         let mut response = match asked.outcome {
             Outcome::Answered(response) => response,
@@ -829,7 +902,7 @@ impl Router {
             .routes
             .geoip_check
             .as_ref()
-            .filter(|_| is_query && match_info.is_none());
+            .filter(|_| match_info.is_none());
         let described = self.answers_are_read();
         let geoip = (described || check.is_some()).then(|| self.geoip.current());
         let located = match &geoip {
@@ -848,7 +921,7 @@ impl Router {
             && let Some((routes, reaches)) = check.order.before(taken)
         {
             let check_started = Instant::now();
-            let checked = self.ask(routes, !reaches, true, request, &log_miss).await;
+            let checked = self.ask(routes, !reaches, request, &log_miss).await;
             let matched = Some(format!("geoip:!{}", check.country));
             let checked_record = describe_route(&checked, None, matched);
             // The time covers the whole check.
@@ -925,32 +998,22 @@ impl Router {
     /// over without a query (overflow); a failed attempt moves on to the next upstream
     /// (failover). `last_answers` is false when the answer being checked follows the last
     /// route, as for a GeoIP check: the last route then gets the attempt timeout too.
-    /// Without `failover`, the first route the query is sent to is the last one asked,
-    /// with no attempt timeout, and its reply or error is the outcome.
     async fn ask<'a>(
         &self,
         (earlier, last): RouteSpan<'a>,
         last_answers: bool,
-        failover: bool,
         request: &Message,
         log_miss: impl Fn(&Route, &Miss),
     ) -> Asked<'a> {
         let mut passed_over = String::new();
         let mut sent = false;
         for route in earlier {
-            match self.attempt(route, request, !failover).await {
+            match self.attempt(route, request, false).await {
                 Ok(response) => {
                     return Asked {
                         route,
                         passed_over,
                         outcome: Outcome::Answered(response),
-                    };
-                }
-                Err(Miss::Failed { error, .. }) if !failover => {
-                    return Asked {
-                        route,
-                        passed_over,
-                        outcome: Outcome::Failed(error),
                     };
                 }
                 Err(miss) => {
@@ -1188,7 +1251,7 @@ fn none_in_country(located: &[Located], country: &str) -> bool {
 fn log_answer(
     origin: Origin,
     query_name: &str,
-    query_type: RecordType,
+    query_type: impl fmt::Debug,
     route: &RouteRecord,
     response: &Message,
     answers: &str,
@@ -1257,8 +1320,9 @@ mod tests {
     use super::*;
     use crate::edns::extract_edns_client_subnet;
     use async_trait::async_trait;
-    use hickory_proto::op::{Edns, Query};
+    use hickory_proto::op::{Edns, OpCode, Query};
     use hickory_proto::rr::Name;
+    use hickory_proto::rr::RecordType;
     use hickory_proto::rr::rdata::opt::EdnsOption;
     use std::time::Duration;
 
@@ -1276,6 +1340,10 @@ mod tests {
                 .unwrap()
                 .push((self.label.clone(), message.clone()));
             Ok(message)
+        }
+
+        async fn relay(&self, _: Vec<u8>) -> Result<Vec<u8>> {
+            unreachable!("these tests relay nothing")
         }
 
         fn name(&self) -> &str {
@@ -1435,28 +1503,6 @@ upstream = "check"
         assert_eq!(ecs.as_deref(), Some("192.0.2.0"));
     }
 
-    #[tokio::test]
-    async fn test_an_update_goes_upstream_unchanged_even_on_a_route_with_ecs() {
-        let (routes, _, seen) = compile(CONFIG);
-        let mut update = Message::new();
-        update.set_op_code(OpCode::Update);
-        update.add_query(Query::query(
-            Name::from_ascii("inherit.test.").unwrap(),
-            RecordType::SOA,
-        ));
-        let mut edns = Edns::new();
-        edns.options_mut().insert(EdnsOption::Unknown(
-            u16::from(EdnsCode::Cookie),
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-        ));
-        update.set_edns(edns);
-
-        let (order, _) = routes.select(&normalize_name("inherit.test."));
-        order.last.query(update.clone()).await.unwrap();
-        let (_, sent) = seen.lock().unwrap().pop().unwrap();
-        assert_eq!(sent.to_vec().unwrap(), update.to_vec().unwrap());
-    }
-
     #[test]
     fn test_routes_share_one_client_per_upstream_and_proxy() {
         let (_, connected, _) = compile(CONFIG);
@@ -1523,6 +1569,10 @@ upstream = "check"
                 hickory_proto::rr::RData::A("93.184.215.14".parse().unwrap()),
             ));
             Ok(response)
+        }
+
+        async fn relay(&self, _: Vec<u8>) -> Result<Vec<u8>> {
+            unreachable!("these tests relay nothing")
         }
 
         fn name(&self) -> &str {
@@ -1979,6 +2029,28 @@ upstream = "check"
             Ok(response)
         }
 
+        /// Echoes the bytes back as a response (QR set), so a test sees what was sent,
+        /// unless the script says to fail, hang, or reply without a zone.
+        async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>> {
+            self.calls.lock().unwrap().push(self.label.clone());
+            match self.script {
+                Script::Fail => anyhow::bail!("connection refused"),
+                Script::Hang => std::future::pending().await,
+                Script::ReplyWithoutZone => {
+                    let mut reply = Message::from_vec(&wire)?;
+                    reply.set_message_type(hickory_proto::op::MessageType::Response);
+                    reply.take_queries();
+                    reply.set_id(0);
+                    Ok(reply.to_vec()?)
+                }
+                _ => {
+                    let mut reply = wire;
+                    reply[2] |= 0x80;
+                    Ok(reply)
+                }
+            }
+        }
+
         fn name(&self) -> &str {
             &self.label
         }
@@ -2098,24 +2170,6 @@ url = "https://c.invalid/dns-query"
     }
 
     #[tokio::test]
-    async fn test_an_update_goes_only_to_the_first_upstream_even_when_it_fails() {
-        let config = order_config(["", "", ""], RULE_A_B);
-        let (router, log, records) = scripted_router(&config, &[("a", Script::Fail)]);
-        let mut update = request(1, "x.rule.test.");
-        update.set_op_code(OpCode::Update);
-
-        let result = router.resolve(&update, [10, 0, 0, 1].into()).await;
-
-        assert!(result.is_err(), "{result:?}");
-        assert_eq!(calls(&log), ["a@direct"]);
-        let route = records.try_recv().unwrap().route.unwrap();
-        assert_eq!(
-            (route.upstream.as_str(), route.passed_over.as_deref()),
-            ("a", None)
-        );
-    }
-
-    #[tokio::test]
     async fn test_servfail_or_refused_fails_over_but_the_last_upstreams_reply_is_returned() {
         for (rcode, reason) in [
             (ResponseCode::ServFail, "ServFail"),
@@ -2207,38 +2261,95 @@ url = "https://c.invalid/dns-query"
         assert_eq!(calls(&log), ["a@direct", "b@direct"]);
     }
 
+    /// Relay `update` through `router` from 10.0.0.1, returning the reply bytes.
+    async fn relay(router: &Router, update: &Message) -> Result<Vec<u8>> {
+        let wire = update.to_vec().unwrap();
+        router.relay(update, &wire, [10, 0, 0, 1].into()).await
+    }
+
+    fn update(id: u16, zone: &str) -> Message {
+        let mut update = request(id, zone);
+        update.set_op_code(OpCode::Update);
+        update
+    }
+
     #[tokio::test]
-    async fn test_an_updates_reply_goes_back_as_the_upstream_sent_it() {
+    async fn test_a_relayed_update_goes_out_and_comes_back_byte_for_byte() {
+        // b would add ECS to a query, and the client's cookie would be dropped
+        let b = "edns_client_ip = \"192.0.2.1\"";
+        let config = order_config(["", b, ""], "[default]\nupstream = \"b\"");
+        let (router, log, records) = scripted_router(&config, &[]);
+        let mut signed = update(7, "zone.test.");
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(
+            u16::from(EdnsCode::Cookie),
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        ));
+        signed.set_edns(edns);
+        let mut echoed = signed.to_vec().unwrap();
+        echoed[2] |= 0x80;
+
+        assert_eq!(relay(&router, &signed).await.unwrap(), echoed);
+        assert_eq!(calls(&log), ["b@direct"]);
+        let route = records.try_recv().unwrap().route.unwrap();
+        assert_eq!(route.ecs, None);
+    }
+
+    #[tokio::test]
+    async fn test_a_relayed_update_goes_to_no_other_upstream_when_its_first_fails() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[("a", Script::Fail)]);
+
+        assert!(relay(&router, &update(1, "x.rule.test.")).await.is_err());
+        assert_eq!(calls(&log), ["a@direct"]);
+        let record = records.try_recv().unwrap();
+        assert_eq!(
+            (record.query_type.as_str(), record.rcode.as_str()),
+            ("Update", "ServFail")
+        );
+        assert_eq!(record.route.unwrap().upstream, "a");
+    }
+
+    #[tokio::test]
+    async fn test_a_message_with_no_zone_gets_notimp_and_goes_nowhere() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, log, _records) = scripted_router(&config, &[]);
+        let mut dso = Message::new();
+        dso.set_id(9).set_op_code(OpCode::Unknown(6));
+
+        let reply = Message::from_vec(&relay(&router, &dso).await.unwrap()).unwrap();
+
+        assert_eq!(
+            (reply.id(), reply.response_code()),
+            (9, ResponseCode::NotImp)
+        );
+        assert!(calls(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_relayed_reply_gets_the_requests_id_and_keeps_its_empty_zone() {
         let config = order_config(["", "", ""], RULE_A_B);
         let (router, _log, _records) = scripted_router(&config, &[("a", Script::ReplyWithoutZone)]);
-        let mut update = request(7, "x.rule.test.");
-        update.set_op_code(OpCode::Update);
 
-        let reply = router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
+        let reply = relay(&router, &update(7, "x.rule.test.")).await.unwrap();
 
+        let reply = Message::from_vec(&reply).unwrap();
         assert_eq!((reply.id(), reply.queries().len()), (7, 0));
     }
 
     #[tokio::test]
-    async fn test_an_update_passes_over_a_full_upstream_and_logs_no_ecs() {
-        let b = "edns_client_ip = \"192.0.2.1\"";
-        let config = order_config(["max_qps = 1", b, ""], RULE_A_B);
+    async fn test_a_relayed_update_passes_over_a_full_upstream() {
+        let config = order_config(["max_qps = 1", "", ""], RULE_A_B);
         let (router, log, records) = scripted_router(&config, &[]);
         let _ = resolve_once(&router, &records, "one.rule.test.").await;
-        let mut update = request(2, "two.rule.test.");
-        update.set_op_code(OpCode::Update);
 
-        router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
+        relay(&router, &update(2, "two.rule.test.")).await.unwrap();
 
         assert_eq!(calls(&log), ["a@direct", "b@direct"]);
         let route = records.try_recv().unwrap().route.unwrap();
         assert_eq!(
-            (
-                route.upstream.as_str(),
-                route.passed_over.as_deref(),
-                &route.ecs
-            ),
-            ("b", Some("a: rate limited"), &None)
+            (route.upstream.as_str(), route.passed_over.as_deref()),
+            ("b", Some("a: rate limited"))
         );
     }
 
@@ -2277,23 +2388,6 @@ url = "https://c.invalid/dns-query"
                 "[default]\nupstream = {default}\n\n[default.geoip_check]\ncountry = \"CN\"\nupstream = {check}"
             ),
         )
-    }
-
-    #[tokio::test]
-    async fn test_an_update_answered_outside_the_country_is_not_asked_again() {
-        let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"c\"]");
-        let (router, log, records) = scripted_router(&config, &[]);
-        let mut update = request(1, "geo.test.");
-        update.set_op_code(OpCode::Update);
-
-        router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
-
-        assert_eq!(calls(&log), ["a@direct"]);
-        let route = records.try_recv().unwrap().route.unwrap();
-        assert_eq!(
-            (route.upstream.as_str(), route.matched.as_deref()),
-            ("a", None)
-        );
     }
 
     #[tokio::test]

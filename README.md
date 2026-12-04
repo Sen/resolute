@@ -114,7 +114,7 @@ upstream = ["cloudflare", "google"]
 - NOERROR (with or without records) and NXDOMAIN are answers, not failures.
 - A rule's `proxy` and `edns_client_ip` apply to every upstream in its list. Without them, each upstream uses its own. `attempt_timeout_ms` must be between 1 and 9999.
 - When every upstream fails, the client gets SERVFAIL.
-- Only a standard query (opcode QUERY) fails over or gets the GeoIP check. Any other, such as a dynamic UPDATE, passes over upstreams that are over their rate limit, then goes to the first upstream it is sent to alone, with the full 10 seconds and its EDNS options unchanged, since that upstream may already have applied it.
+- Only a standard query (opcode QUERY) fails over, is cached, or gets ECS or the GeoIP check. Any other, such as a dynamic UPDATE, is relayed: its zone picks the rule, upstreams over their rate limit are passed over, and the first upstream it is sent to is the only one, with the full 10 seconds, since that upstream may already have applied it. Its bytes go out as the client sent them and the reply comes back as the upstream sent it but for its ID, so a TSIG or SIG(0) signature stays valid (unless the reply has to be cut to fit UDP).
 - The log line names the upstreams passed over and why: `-> google via us (after cloudflare: timeout) [ECS:...]`, and the query log shows `after cloudflare: timeout` next to the upstream. The reasons are `timeout`, `error`, `ServFail`, `Refused`, and `rate limited`. With `log_level = "debug"`, each failed attempt is logged with its full error.
 - Startup fails when a list is empty, names an unknown upstream, or names one twice.
 

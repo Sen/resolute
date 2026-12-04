@@ -1,11 +1,11 @@
 //! UDP/TCP DNS server implementation.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Header, Message, ResponseCode};
+use hickory_proto::op::{Header, Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::opt::OPT;
 use hickory_proto::serialize::binary::BinDecodable;
 use socket2::{Domain, Socket, Type};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream};
@@ -174,7 +174,7 @@ async fn handle_udp_query(
     debug!("Received UDP query from {} ({} bytes)", src, data.len());
 
     let Some(response_bytes) = answer(data, Transport::Udp, async |request| {
-        router.resolve(request, src.ip()).await
+        dispatch(router, request, data, src.ip()).await
     })
     .await
     else {
@@ -208,7 +208,7 @@ async fn handle_tcp_connection(
 
     while let Some(data) = read_tcp_query(&mut stream, src, TCP_IDLE_TIMEOUT).await? {
         let Some(response_bytes) = answer(&data, Transport::Tcp, async |request| {
-            router.resolve(request, src.ip()).await
+            dispatch(router, request, &data, src.ip()).await
         })
         .await
         else {
@@ -285,17 +285,44 @@ impl Transport {
     }
 }
 
+/// A reply to a client: a message to encode, or a relayed reply's bytes to send as they are.
+enum Reply {
+    Message(Message),
+    Wire(Vec<u8>),
+}
+
+impl From<Message> for Reply {
+    fn from(message: Message) -> Self {
+        Reply::Message(message)
+    }
+}
+
+/// Resolve a standard query; relay anything else, such as an UPDATE, as the bytes `wire`
+/// the client sent (see `Router::relay`).
+async fn dispatch(
+    router: &Arc<Router>,
+    request: &Message,
+    wire: &[u8],
+    client: IpAddr,
+) -> Result<Reply> {
+    if request.op_code() == OpCode::Query {
+        router.resolve(request, client).await.map(Reply::Message)
+    } else {
+        router.relay(request, wire, client).await.map(Reply::Wire)
+    }
+}
+
 /// Turn one DNS request packet into its reply packet for `transport`.
 /// A packet that does not parse gets FORMERR and a failed resolve gets SERVFAIL, so the
 /// client hears back instead of timing out. A reply larger than the client accepts over
 /// UDP is cut to its header, question, and an OPT without options, with TC set, so the
-/// client retries over TCP.
+/// client retries over TCP. A relayed reply goes back as it is when it fits.
 /// Returns `None` only when there is nothing to reply to (no readable header) or the
 /// reply cannot be serialized.
-async fn answer(
+async fn answer<R: Into<Reply>>(
     data: &[u8],
     transport: Transport,
-    resolve: impl AsyncFnOnce(&Message) -> Result<Message>,
+    resolve: impl AsyncFnOnce(&Message) -> Result<R>,
 ) -> Option<Vec<u8>> {
     let request = match Message::from_bytes(data) {
         Ok(request) => request,
@@ -309,16 +336,22 @@ async fn answer(
             ));
         }
     };
-    let response = match resolve(&request).await {
-        Ok(response) => response,
+    let reply = match resolve(&request).await {
+        Ok(reply) => reply.into(),
         Err(e) => {
             warn!("Failed to resolve query: {:#}", e);
-            error_response(&request, ResponseCode::ServFail)
+            Reply::Message(error_response(&request, ResponseCode::ServFail))
         }
     };
 
-    let bytes = encode(&response)?;
     let limit = transport.reply_limit(&request);
+    let response = match reply {
+        Reply::Message(response) => response,
+        Reply::Wire(bytes) if bytes.len() <= limit => return Some(bytes),
+        // Too large for the client: cut like any reply (its signature cannot survive that)
+        Reply::Wire(bytes) => Message::from_vec(&bytes).ok()?,
+    };
+    let bytes = encode(&response)?;
     if bytes.len() <= limit {
         return Some(bytes);
     }
@@ -557,11 +590,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_relayed_reply_bytes_go_back_as_they_are() {
+        let relayed = vec![0x03, 0x09, 0xa8, 0x04, 0, 0, 0, 0, 0, 0, 0, 0];
+        let bytes = answer(&request_bytes(), Transport::Udp, async |_: &Message| {
+            Ok(Reply::Wire(relayed.clone()))
+        })
+        .await;
+        assert_eq!(bytes, Some(relayed));
+    }
+
+    #[tokio::test]
     async fn test_packet_without_a_header_gets_no_reply() {
         assert!(
-            answer(&[0x03], Transport::Udp, async |_: &Message| anyhow::bail!(
-                "not called"
-            ))
+            answer(
+                &[0x03],
+                Transport::Udp,
+                async |_: &Message| -> Result<Message> { anyhow::bail!("not called") }
+            )
             .await
             .is_none()
         );

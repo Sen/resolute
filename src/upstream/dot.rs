@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use hickory_proto::op::{Message, OpCode, Query};
+use hickory_proto::op::{Message, Query};
 use hickory_proto::serialize::binary::BinDecodable;
 use rustls::pki_types::ServerName;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -233,17 +233,11 @@ impl DotClient {
 
     /// Send a DNS query over an idle connection, or a new one. The server may have closed
     /// the idle connection, or left a reply to an earlier query on it, so a failure there
-    /// is retried once on a new connection. Only a standard query is: anything else, such
-    /// as an UPDATE, may have been applied before the failure, so it goes on a new
-    /// connection and is sent once.
+    /// is retried once on a new connection.
     async fn send_query(&self, message: &Message) -> Result<Message> {
-        let framed = length_prefixed(message)?;
+        let framed = length_prefixed(&message.to_vec()?)?;
 
-        let idle = match message.op_code() {
-            OpCode::Query => self.take_idle(),
-            _ => None,
-        };
-        if let Some(mut stream) = idle {
+        if let Some(mut stream) = self.take_idle() {
             match ask(&mut stream, &framed, message).await {
                 Ok(reply) => {
                     self.put_idle(stream);
@@ -261,16 +255,37 @@ impl DotClient {
         self.put_idle(stream);
         Ok(reply)
     }
+
+    /// Send `wire` once, on a new connection, where no reply to another query can wait, and
+    /// read its reply. Only its QR bit is checked: the reply to an UPDATE may leave its zone
+    /// section empty (RFC 2136 3.8), a server without UPDATE support may answer NOTIMP
+    /// with another opcode, and the router gives the reply the client's ID.
+    async fn relay_once(&self, wire: &[u8]) -> Result<Vec<u8>> {
+        let framed = length_prefixed(wire)?;
+        let mut stream = self.open().await?;
+        let reply = exchange(&mut stream, &framed).await?;
+        if reply.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+            anyhow::bail!("DOT reply is not a DNS response");
+        }
+        self.put_idle(stream);
+        Ok(reply)
+    }
+
+    fn timed_out(&self) -> String {
+        format!(
+            "DOT query to {} timed out after {:?}",
+            self.server, self.timeout
+        )
+    }
 }
 
-/// `message` as DNS over TCP sends it: its length in two bytes, then the message. Built as
+/// A message as DNS over TCP sends it: its length in two bytes, then the message. Built as
 /// one buffer, so it goes out in one TLS record.
-fn length_prefixed(message: &Message) -> Result<Vec<u8>> {
-    let wire_format = message.to_vec()?;
-    let len = u16::try_from(wire_format.len()).context("DNS query too long for DOT")?;
-    let mut framed = Vec::with_capacity(2 + wire_format.len());
+fn length_prefixed(wire: &[u8]) -> Result<Vec<u8>> {
+    let len = u16::try_from(wire.len()).context("DNS query too long for DOT")?;
+    let mut framed = Vec::with_capacity(2 + wire.len());
     framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(&wire_format);
+    framed.extend_from_slice(wire);
     Ok(framed)
 }
 
@@ -281,17 +296,10 @@ fn length_prefixed(message: &Message) -> Result<Vec<u8>> {
 async fn ask(stream: &mut TlsConnection, framed: &[u8], query: &Message) -> Result<Message> {
     let reply = Message::from_bytes(&exchange(stream, framed).await?)
         .context("Failed to parse DOT response")?;
-    if reply.id() != query.id() || !answers_questions(&reply, query) {
+    if reply.id() != query.id() || !same_questions(reply.queries(), query.queries()) {
         anyhow::bail!("DOT response does not answer the query sent");
     }
     Ok(reply)
-}
-
-/// Whether `reply` asks what `query` asked. Not checked for a non-standard query, such as
-/// an UPDATE: it goes on a new connection, where no reply to another query can wait, and
-/// its reply may leave the zone section empty (RFC 2136 3.8) or, as a NOTIMP, the opcode.
-fn answers_questions(reply: &Message, query: &Message) -> bool {
-    query.op_code() != OpCode::Query || same_questions(reply.queries(), query.queries())
 }
 
 /// Whether two question sections ask the same, ignoring name case and the root label.
@@ -334,12 +342,14 @@ impl UpstreamClient for DotClient {
 
         tokio::time::timeout(self.timeout, self.send_query(&message))
             .await
-            .with_context(|| {
-                format!(
-                    "DOT query to {} timed out after {:?}",
-                    self.server, self.timeout
-                )
-            })?
+            .with_context(|| self.timed_out())?
+    }
+
+    async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>> {
+        debug!("[{}] DOT relay of a {}-byte message", self.name, wire.len());
+        tokio::time::timeout(self.timeout, self.relay_once(&wire))
+            .await
+            .with_context(|| self.timed_out())?
     }
 
     fn name(&self) -> &str {
@@ -350,7 +360,7 @@ impl UpstreamClient for DotClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, ResponseCode};
+    use hickory_proto::op::{MessageType, OpCode, ResponseCode};
     use hickory_proto::rr::{Name, RecordType};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -441,7 +451,7 @@ mod tests {
     fn query_goes_out_with_its_length_in_front() {
         let query = create_test_query("example.com");
         let wire = query.to_vec().unwrap();
-        let framed = length_prefixed(&query).unwrap();
+        let framed = length_prefixed(&wire).unwrap();
         assert_eq!(
             framed[..2],
             u16::try_from(wire.len()).unwrap().to_be_bytes()
@@ -586,7 +596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_update_goes_on_a_new_connection_so_it_is_never_sent_twice() {
+    async fn a_relayed_update_goes_on_a_new_connection_and_its_reply_comes_back_as_sent() {
         let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
         let client = local_client(server);
 
@@ -596,9 +606,14 @@ mod tests {
             .unwrap();
         let mut update = create_test_query("example.com");
         update.set_op_code(OpCode::Update);
-        let reply = client.query(update).await.unwrap();
+        let reply = client.relay(update.to_vec().unwrap()).await.unwrap();
 
-        assert_eq!(reply.response_code(), ResponseCode::NotImp);
+        // NOTIMP with opcode QUERY and no question: taken as the reply all the same
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(
+            (reply.id(), reply.response_code(), reply.queries().len()),
+            (1234, ResponseCode::NotImp, 0)
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
