@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result};
 use maxminddb::{PathElement, Reader};
-use reqwest::Proxy;
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
@@ -13,7 +12,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, trace, warn};
 
-use crate::config::{GeoIpConfig, ProxyConfig};
+use crate::config::{GeoIpConfig, ProxyConfig, redact_proxy_url, reqwest_proxy};
 
 /// How often a waiting GeoIP update looks at the clock.
 const UPDATE_CHECK_STEP: Duration = Duration::from_secs(600);
@@ -231,7 +230,8 @@ async fn download_mmdb(
     if let Some(proxy_cfg) = proxy_config {
         info!(
             "Downloading GeoIP database from: {} via proxy: {}",
-            url, proxy_cfg.url
+            url,
+            redact_proxy_url(&proxy_cfg.url)
         );
     } else {
         info!("Downloading GeoIP database from: {}", url);
@@ -244,17 +244,7 @@ async fn download_mmdb(
         .use_rustls_tls();
 
     if let Some(proxy_cfg) = proxy_config {
-        let proxy_url = &proxy_cfg.url;
-        let reqwest_proxy = if proxy_url.starts_with("socks5://") {
-            // reqwest requires socks5h:// for DNS resolution through proxy
-            let socks_url = proxy_url.replace("socks5://", "socks5h://");
-            Proxy::all(&socks_url)
-                .with_context(|| format!("Invalid SOCKS5 proxy URL: {}", proxy_url))?
-        } else {
-            Proxy::all(proxy_url)
-                .with_context(|| format!("Invalid HTTP proxy URL: {}", proxy_url))?
-        };
-        client_builder = client_builder.proxy(reqwest_proxy);
+        client_builder = client_builder.proxy(reqwest_proxy(&proxy_cfg.url)?);
     }
 
     let client = client_builder.build()?;

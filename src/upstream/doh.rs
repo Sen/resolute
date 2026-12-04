@@ -6,12 +6,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
-use reqwest::{Client, Proxy, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use std::time::Duration;
 use tracing::{debug, trace};
 
 use super::UpstreamClient;
-use crate::config::ProxyConfig;
+use crate::config::{ProxyConfig, redact_proxy_url, reqwest_proxy};
 
 /// DNS over HTTPS client
 pub struct DohClient {
@@ -37,19 +37,12 @@ impl DohClient {
 
         // Configure proxy if specified
         if let Some(proxy_config) = proxy {
-            let proxy_url = &proxy_config.url;
-            let reqwest_proxy = if proxy_url.starts_with("socks5://") {
-                // reqwest uses socks5h for DNS resolution through proxy
-                let socks_url = proxy_url.replace("socks5://", "socks5h://");
-                Proxy::all(&socks_url)
-                    .with_context(|| format!("Invalid SOCKS5 proxy URL: {}", proxy_url))?
-            } else {
-                // HTTP/HTTPS proxy
-                Proxy::all(proxy_url)
-                    .with_context(|| format!("Invalid HTTP proxy URL: {}", proxy_url))?
-            };
-            builder = builder.proxy(reqwest_proxy);
-            debug!("DOH client '{}' using proxy: {}", name, proxy_url);
+            builder = builder.proxy(reqwest_proxy(&proxy_config.url)?);
+            debug!(
+                "DOH client '{}' using proxy: {}",
+                name,
+                redact_proxy_url(&proxy_config.url)
+            );
         }
 
         let client = builder.build().context("Failed to create HTTP client")?;

@@ -367,10 +367,35 @@ impl ProxyConfig {
         } else {
             anyhow::bail!(
                 "Invalid proxy URL '{}'. Must start with http://, https://, or socks5://",
-                self.url
+                redact_proxy_url(&self.url)
             )
         }
     }
+}
+
+/// `url` without its user info, for logs and errors: a proxy URL may hold a password.
+/// Everything up to the last `@` is hidden, so a password with an unencoded `/`, `?` or
+/// `#` (which ends the URL's authority early) is hidden too.
+pub fn redact_proxy_url(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    match rest.rfind('@') {
+        Some(at) => format!("{scheme}***@{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// The reqwest proxy for a proxy URL. A `socks5://` proxy becomes `socks5h://`, so the
+/// proxy, not the system resolver, looks up the host names sent through it.
+pub fn reqwest_proxy(url: &str) -> Result<reqwest::Proxy> {
+    let reqwest_url = match url.strip_prefix("socks5://") {
+        Some(rest) => format!("socks5h://{rest}"),
+        None => url.to_string(),
+    };
+    reqwest::Proxy::all(&reqwest_url)
+        .with_context(|| format!("Invalid proxy URL: {}", redact_proxy_url(url)))
 }
 
 /// Parsed proxy type
@@ -1081,6 +1106,32 @@ upstream = "alidns"
             (check.country.as_str(), check.upstream.as_slice()),
             ("CN", ["cloudflare".to_string()].as_slice())
         );
+    }
+
+    #[test]
+    fn a_proxy_url_is_logged_without_its_credentials() {
+        for (url, shown) in [
+            (
+                "socks5://alice:s3cret@10.0.0.1:1080",
+                "socks5://***@10.0.0.1:1080",
+            ),
+            ("http://a:p@ss@10.0.0.1:8080", "http://***@10.0.0.1:8080"),
+            (
+                "http://user:pa/ss?#@10.0.0.1:8080",
+                "http://***@10.0.0.1:8080",
+            ),
+            ("socks5://10.0.0.1:1080", "socks5://10.0.0.1:1080"),
+            ("alice:s3cret@10.0.0.1", "***@10.0.0.1"),
+        ] {
+            assert_eq!(redact_proxy_url(url), shown);
+        }
+        for url in [
+            "socks5://alice:s3cret@[bad",
+            "http://user:s3/cret@10.0.0.1:8080",
+        ] {
+            let error = format!("{:#}", reqwest_proxy(url).unwrap_err());
+            assert!(!error.contains("s3"), "{error}");
+        }
     }
 
     #[test]

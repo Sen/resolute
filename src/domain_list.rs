@@ -17,6 +17,8 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use xz2::read::XzDecoder;
 
+use crate::config::{redact_proxy_url, reqwest_proxy};
+
 // ============================================================================
 // Protobuf definitions for v2fly geosite.dat format
 // See: https://github.com/v2fly/v2ray-core/blob/master/app/router/routercommon/common.proto
@@ -333,7 +335,10 @@ impl DomainListLoader {
 
     /// Download geosite.dat from URL
     async fn download_geosite_dat(&self, cache_file: &Path) -> Result<()> {
-        let proxy_info = self.proxy_url.as_deref().unwrap_or("direct");
+        let proxy_info = self
+            .proxy_url
+            .as_deref()
+            .map_or_else(|| "direct".to_string(), redact_proxy_url);
         info!(
             "Downloading domain list from: {} via {}",
             self.dat_url, proxy_info
@@ -343,15 +348,7 @@ impl DomainListLoader {
 
         // Build HTTP client with optional proxy
         let client = if let Some(ref proxy_url) = self.proxy_url {
-            let proxy = if proxy_url.starts_with("socks5://") {
-                // reqwest uses socks5h for DNS resolution through proxy
-                let socks_url = proxy_url.replace("socks5://", "socks5h://");
-                reqwest::Proxy::all(&socks_url)
-                    .with_context(|| format!("Invalid SOCKS5 proxy URL: {}", proxy_url))?
-            } else {
-                reqwest::Proxy::all(proxy_url)
-                    .with_context(|| format!("Invalid proxy URL: {}", proxy_url))?
-            };
+            let proxy = reqwest_proxy(proxy_url)?;
             reqwest::Client::builder()
                 .proxy(proxy)
                 .build()
