@@ -375,6 +375,9 @@ impl ProxyConfig {
                 redact_proxy_url(&self.url)
             )
         };
+        // Built as the DoH client and the downloads build it, so a URL reqwest refuses (an
+        // unencoded '/' in a password, say) stops startup too
+        reqwest_proxy(&self.url)?;
         if let ProxyType::Socks5(_) = proxy {
             Socks5Proxy::parse(&self.url).with_context(|| {
                 format!("Invalid SOCKS5 proxy URL '{}'", redact_proxy_url(&self.url))
@@ -1265,6 +1268,7 @@ upstream = "alidns"
                 true,
             ),
             ("ftp://alice@127.0.0.1:21", true),
+            ("http://user:pa/ss@10.0.0.1:8080", true),
             ("socks5://alice:s3cret@127.0.0.1:1080", false),
             ("http://127.0.0.1:8080", false),
         ] {
