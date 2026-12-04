@@ -44,7 +44,7 @@ pub struct ServerConfig {
 }
 
 fn default_listen() -> Vec<SocketAddr> {
-    vec!["127.0.0.1:53".parse().unwrap()]
+    vec![SocketAddr::from(([127, 0, 0, 1], 53))]
 }
 
 /// Deserialize listen addresses from either a single string or an array
@@ -277,7 +277,7 @@ pub struct WebConfig {
 }
 
 fn default_web_listen() -> SocketAddr {
-    "127.0.0.1:8053".parse().unwrap()
+    SocketAddr::from(([127, 0, 0, 1], 8053))
 }
 
 fn default_retention_days() -> u32 {
@@ -331,14 +331,11 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     /// Parse proxy URL and return type and address
     pub fn parse_url(&self) -> Result<ProxyType> {
-        if self.url.starts_with("http://") {
-            let addr = self.url.strip_prefix("http://").unwrap();
+        if let Some(addr) = self.url.strip_prefix("http://") {
             Ok(ProxyType::Http(addr.to_string()))
-        } else if self.url.starts_with("https://") {
-            let addr = self.url.strip_prefix("https://").unwrap();
+        } else if let Some(addr) = self.url.strip_prefix("https://") {
             Ok(ProxyType::Https(addr.to_string()))
-        } else if self.url.starts_with("socks5://") {
-            let addr = self.url.strip_prefix("socks5://").unwrap();
+        } else if let Some(addr) = self.url.strip_prefix("socks5://") {
             Ok(ProxyType::Socks5(addr.to_string()))
         } else {
             anyhow::bail!(
@@ -583,14 +580,14 @@ impl Config {
                 );
             }
             // Check proxy references in rules
-            if let Some(ref proxy_name) = rule.proxy {
-                if !self.proxies.contains_key(proxy_name) {
-                    anyhow::bail!(
-                        "Rule references unknown proxy '{}'. Available: {:?}",
-                        proxy_name,
-                        self.proxies.keys().collect::<Vec<_>>()
-                    );
-                }
+            if let Some(ref proxy_name) = rule.proxy
+                && !self.proxies.contains_key(proxy_name)
+            {
+                anyhow::bail!(
+                    "Rule references unknown proxy '{}'. Available: {:?}",
+                    proxy_name,
+                    self.proxies.keys().collect::<Vec<_>>()
+                );
             }
         }
 
@@ -618,45 +615,45 @@ impl Config {
         }
 
         // Check proxy reference in default config
-        if let Some(ref proxy_name) = self.default.proxy {
-            if !self.proxies.contains_key(proxy_name) {
-                anyhow::bail!("Default proxy '{}' not found in proxies", proxy_name);
-            }
+        if let Some(ref proxy_name) = self.default.proxy
+            && !self.proxies.contains_key(proxy_name)
+        {
+            anyhow::bail!("Default proxy '{}' not found in proxies", proxy_name);
         }
 
         // Check proxy reference in domain_list config
-        if let Some(ref proxy_name) = self.domain_list.proxy {
-            if !self.proxies.contains_key(proxy_name) {
-                anyhow::bail!(
-                    "domain_list.proxy '{}' not found in proxies. Available: {:?}",
-                    proxy_name,
-                    self.proxies.keys().collect::<Vec<_>>()
-                );
-            }
+        if let Some(ref proxy_name) = self.domain_list.proxy
+            && !self.proxies.contains_key(proxy_name)
+        {
+            anyhow::bail!(
+                "domain_list.proxy '{}' not found in proxies. Available: {:?}",
+                proxy_name,
+                self.proxies.keys().collect::<Vec<_>>()
+            );
         }
 
         // Check proxy reference in geoip config
-        if let Some(ref proxy_name) = self.geoip.proxy {
-            if !self.proxies.contains_key(proxy_name) {
-                anyhow::bail!(
-                    "geoip.proxy '{}' not found in proxies. Available: {:?}",
-                    proxy_name,
-                    self.proxies.keys().collect::<Vec<_>>()
-                );
-            }
+        if let Some(ref proxy_name) = self.geoip.proxy
+            && !self.proxies.contains_key(proxy_name)
+        {
+            anyhow::bail!(
+                "geoip.proxy '{}' not found in proxies. Available: {:?}",
+                proxy_name,
+                self.proxies.keys().collect::<Vec<_>>()
+            );
         }
 
         // Check proxy references in upstreams
         for (name, upstream) in &self.upstreams {
-            if let Some(proxy_name) = upstream.proxy() {
-                if !self.proxies.contains_key(proxy_name) {
-                    anyhow::bail!(
-                        "Upstream '{}' references unknown proxy '{}'. Available: {:?}",
-                        name,
-                        proxy_name,
-                        self.proxies.keys().collect::<Vec<_>>()
-                    );
-                }
+            if let Some(proxy_name) = upstream.proxy()
+                && !self.proxies.contains_key(proxy_name)
+            {
+                anyhow::bail!(
+                    "Upstream '{}' references unknown proxy '{}'. Available: {:?}",
+                    name,
+                    proxy_name,
+                    self.proxies.keys().collect::<Vec<_>>()
+                );
             }
         }
 

@@ -13,6 +13,7 @@ mod config;
 mod domain_list;
 mod edns;
 mod geoip;
+mod log_writer;
 mod query_log;
 mod rate_limit;
 mod router;
@@ -29,6 +30,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::geoip::GeoIpLookup;
+use crate::log_writer::LogWriter;
 use crate::query_log::{QueryLog, QueryLogReader};
 use crate::router::Router;
 use crate::server::DnsServer;
@@ -105,7 +107,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Initialize logging with the specified level
+/// Initialize logging with the specified level, buffered by `LogWriter`
 fn init_logging(level: &str) -> Result<()> {
     let level = level.parse::<Level>().unwrap_or(Level::INFO);
 
@@ -114,6 +116,7 @@ fn init_logging(level: &str) -> Result<()> {
         .from_env_lossy();
 
     tracing_subscriber::fmt()
+        .with_writer(LogWriter::stdout().context("Failed to start the log flush thread")?)
         .with_env_filter(filter)
         .with_target(true)
         .with_thread_ids(false)

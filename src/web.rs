@@ -118,7 +118,7 @@ async fn read<T: Send + 'static>(
     tokio::task::spawn_blocking(move || query(&reader.open()?)).await?
 }
 
-fn read_failed(e: anyhow::Error) -> Response {
+fn read_failed(e: &anyhow::Error) -> Response {
     warn!("Web page could not read the query log: {:#}", e);
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -254,7 +254,7 @@ async fn dashboard_page(
             let chart = Chart::new(&d, first_hour, range);
             render(DashboardPage { range, d, chart })
         }
-        Err(e) => read_failed(e),
+        Err(e) => read_failed(&e),
     }
 }
 
@@ -503,14 +503,14 @@ async fn log_page(State(state): State<Arc<AppState>>, Query(params): Query<LogPa
     };
     match load_rows(&state, params.clone()).await {
         Ok(rows) => render(LogPage { params, rows }),
-        Err(e) => read_failed(e),
+        Err(e) => read_failed(&e),
     }
 }
 
 async fn log_rows(State(state): State<Arc<AppState>>, Query(params): Query<LogParams>) -> Response {
     match load_rows(&state, params).await {
         Ok(rows) => render(rows),
-        Err(e) => read_failed(e),
+        Err(e) => read_failed(&e),
     }
 }
 

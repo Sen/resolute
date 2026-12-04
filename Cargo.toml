@@ -39,3 +39,24 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # jemalloc for better memory performance (Linux/macOS only)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6.1"
+
+# Lints beyond clippy's defaults that catch needless copies and panics. Tests may still
+# unwrap (see clippy.toml).
+[lints.clippy]
+assigning_clones = "warn"
+expect_used = "warn"
+format_collect = "warn"
+format_push_string = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+large_futures = "warn"
+large_types_passed_by_value = "warn"
+needless_collect = "warn"
+needless_pass_by_value = "warn"
+or_fun_call = "warn"
+panic = "warn"
+rc_buffer = "warn"
+redundant_clone = "warn"
+trivially_copy_pass_by_ref = "warn"
+unnecessary_box_returns = "warn"
+unwrap_used = "warn"

@@ -160,7 +160,7 @@ impl Routes {
                 connect,
             )?;
             rules.push(CompiledRule {
-                domains: DomainMatcher::new(rule_domains(rule, loaded_domains)),
+                domains: DomainMatcher::new(&rule_domains(rule, loaded_domains)),
                 rule_index: idx + 1, // 1-based for display
                 route,
             });
@@ -235,8 +235,8 @@ fn build_route(
         .upstreams
         .get(upstream_name)
         .with_context(|| format!("Upstream '{}' not found", upstream_name))?;
-    let proxy_name = proxy_override.or(upstream.proxy()).cloned();
-    let edns_mode = edns_override.unwrap_or(upstream.edns_client_ip());
+    let proxy_name = proxy_override.or_else(|| upstream.proxy()).cloned();
+    let edns_mode = edns_override.unwrap_or_else(|| upstream.edns_client_ip());
     let edns_subnet = config.resolve_edns_subnet(edns_mode, proxy_name.as_deref());
 
     let key = (upstream_name.to_string(), proxy_name.clone());
@@ -744,10 +744,7 @@ impl Router {
         extract_response_ips(response)
             .into_iter()
             .map(|ip| {
-                let country = self
-                    .geoip
-                    .lookup_country(ip)
-                    .unwrap_or_else(|| "??".to_string());
+                let country = self.geoip.lookup_country(ip).unwrap_or("??");
                 format!("{}({})", ip, country)
             })
             .collect()

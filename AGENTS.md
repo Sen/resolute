@@ -4,13 +4,14 @@ Resolute is a DNS proxy written in Rust. It listens on UDP and TCP (IPv4 and IPv
 
 ## Layout
 
-- `src/main.rs`: CLI (clap), config loading, startup.
+- `src/main.rs`: CLI (clap), config loading, startup. `src/log_writer.rs`: the buffered log output (info lines are flushed every 100 ms, warnings at once).
 - `src/server.rs`: UDP and TCP listeners, one per listen address.
 - `src/router.rs`: rule matching and upstream selection, plus the per-query log line.
 - `src/upstream/`: `mod.rs` holds the upstream trait; `doh.rs` (reqwest) and `dot.rs` (tokio-rustls) implement it.
 - `src/rate_limit.rs`: the token bucket behind an upstream's `max_qps`.
 - `src/cache.rs` (moka), `src/edns.rs` (EDNS Client Subnet), `src/geoip.rs` (maxminddb), `src/domain_list.rs` (v2fly `dlc.dat`), `src/config.rs` (TOML schema).
 - `src/query_log.rs`: the SQLite query log behind `[web]`. `src/web.rs`: the dashboard and query log pages (axum). Their HTML is in `templates/` (askama). `assets/` holds the vendored `htmx.min.js` (4.0.2) and the generated `app.css`; both are embedded in the binary.
+- `examples/fake_doh.rs`: a local DoH upstream that answers at once, for the `bench` skill.
 
 Unit tests live in `#[cfg(test)] mod tests` blocks inside these files. There is no `tests/` directory.
 
@@ -21,7 +22,7 @@ cargo build
 cargo test                                    # offline unit tests
 cargo test -- --ignored                       # needs network access and a real mmdb file
 cargo clippy --all-targets
-rustfmt --edition 2024 <files you changed>
+rustfmt --edition 2024 <files you changed>     # on src/main.rs it also formats every module; restore those
 scripts/build-css.sh                          # regenerate assets/app.css after changing classes in templates/
 ```
 
@@ -42,6 +43,10 @@ Use the project skill at `.agents/skills/verify/` (`.claude/skills/verify` is a 
 
 - Never drive or kill the user's own Resolute instance (for example one started with the repo's `config.toml`, often on port 53).
 - Stop your instance with the skill's `stop` command when finished, including after failed attempts.
+
+## Measuring performance
+
+`/perf-review` (`.agents/skills/perf-review/`) finds costs on the per-query path. Measure a performance change with the `bench` skill (`.agents/skills/bench/`): run it on the base commit and on the change, and report the `compare` output. It uses dnsperf and a local fake upstream, so no query leaves the machine.
 
 ## Rules
 

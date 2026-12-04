@@ -101,7 +101,7 @@ impl QueryLog {
         let writer_drops = drops.clone();
         std::thread::Builder::new()
             .name("query-log".to_string())
-            .spawn(move || run_writer(conn, receiver, retention_ms, &writer_drops))
+            .spawn(move || run_writer(conn, &receiver, retention_ms, &writer_drops))
             .context("Failed to start the query log writer")?;
         Ok(Self { sender, drops })
     }
@@ -150,7 +150,7 @@ impl DropReporter {
 
 fn run_writer(
     mut conn: Connection,
-    receiver: Receiver<QueryRecord>,
+    receiver: &Receiver<QueryRecord>,
     retention_ms: i64,
     drops: &DropReporter,
 ) {

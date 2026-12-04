@@ -72,12 +72,8 @@ impl DotClient {
 
         // Only SOCKS5 proxy is supported for DOT (TCP connections)
         let socks5_proxy = if let Some(proxy_config) = proxy {
-            if proxy_config.url.starts_with("socks5://") {
-                let addr = proxy_config
-                    .url
-                    .strip_prefix("socks5://")
-                    .unwrap()
-                    .to_string();
+            if let Some(addr) = proxy_config.url.strip_prefix("socks5://") {
+                let addr = addr.to_string();
                 debug!("DOT client '{}' using SOCKS5 proxy: {}", name, addr);
                 Some(addr)
             } else {

@@ -16,11 +16,9 @@ use tracing::trace;
 pub fn add_edns_client_subnet(message: &mut Message, subnet: &EdnsSubnet) {
     // Determine prefix length: use custom if provided, otherwise default
     // Default: /24 for IPv4, /56 for IPv6 (common recommendations)
-    let source_prefix_len = subnet.prefix_len.unwrap_or_else(|| {
-        match subnet.ip {
-            IpAddr::V4(_) => 24,
-            IpAddr::V6(_) => 56,
-        }
+    let source_prefix_len = subnet.prefix_len.unwrap_or(match subnet.ip {
+        IpAddr::V4(_) => 24,
+        IpAddr::V6(_) => 56,
     });
     let scope_prefix_len = 0;
 
@@ -60,7 +58,7 @@ pub fn extract_edns_client_subnet(message: &Message) -> Option<ClientSubnet> {
 
     for (_code, option) in edns.options().as_ref().iter() {
         if let EdnsOption::Subnet(subnet) = option {
-            return Some(subnet.clone());
+            return Some(*subnet);
         }
     }
 

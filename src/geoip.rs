@@ -3,7 +3,7 @@
 //! Supports loading from local file or downloading from URL.
 
 use anyhow::{Context, Result};
-use maxminddb::{Reader, geoip2};
+use maxminddb::{PathElement, Reader};
 use reqwest::Proxy;
 use std::fs;
 use std::io::Write;
@@ -72,9 +72,9 @@ impl GeoIpLookup {
         anyhow::bail!("No GeoIP source configured (neither path nor url)")
     }
 
-    /// Look up the country code for an IP address
-    pub fn lookup_country(&self, ip: IpAddr) -> Option<String> {
-        // maxminddb 0.27+ uses lookup().decode() pattern
+    /// Look up the country code for an IP address. Only `country.iso_code` is decoded, and
+    /// the code is borrowed from the database.
+    pub fn lookup_country(&self, ip: IpAddr) -> Option<&str> {
         let lookup_result = match self.reader.lookup(ip) {
             Ok(result) => result,
             Err(e) => {
@@ -85,12 +85,12 @@ impl GeoIpLookup {
             }
         };
 
-        match lookup_result.decode::<geoip2::Country>() {
-            Ok(Some(result)) => {
-                // In maxminddb 0.27+, country.iso_code is directly accessible
-                let country_code = result.country.iso_code.map(|s| s.to_string());
-                trace!("GeoIP lookup {}: {:?}", ip, country_code);
-                country_code
+        match lookup_result
+            .decode_path(&[PathElement::Key("country"), PathElement::Key("iso_code")])
+        {
+            Ok(Some(country_code)) => {
+                trace!("GeoIP lookup {}: {}", ip, country_code);
+                Some(country_code)
             }
             Ok(None) => {
                 trace!("GeoIP lookup {}: no data", ip);

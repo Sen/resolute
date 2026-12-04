@@ -139,7 +139,7 @@ pub struct DomainMatch<'a> {
 
 impl DomainMatcher {
     /// Compile a list. Invalid regexps are logged and skipped.
-    pub fn new(list: DomainList) -> Self {
+    pub fn new(list: &DomainList) -> Self {
         let regexps = list
             .regexps
             .iter()
@@ -247,17 +247,17 @@ impl DomainListLoader {
 
         // Look up in cache
         let name_lower = name.to_lowercase();
-        if let Some(cache) = &self.geosite_cache {
-            if let Some(list) = cache.get(&name_lower) {
-                debug!(
-                    "Found domain list '{}': {} domains, {} suffixes, {} keywords",
-                    name,
-                    list.domains.len(),
-                    list.domain_suffixes.len(),
-                    list.keywords.len()
-                );
-                return Ok(list.clone());
-            }
+        if let Some(cache) = &self.geosite_cache
+            && let Some(list) = cache.get(&name_lower)
+        {
+            debug!(
+                "Found domain list '{}': {} domains, {} suffixes, {} keywords",
+                name,
+                list.domains.len(),
+                list.domain_suffixes.len(),
+                list.keywords.len()
+            );
+            return Ok(list.clone());
         }
 
         // List available names for debugging
@@ -425,7 +425,7 @@ impl DomainListLoader {
         source: &Path,
     ) -> Result<DomainList> {
         let mut list = DomainList::new();
-        let base_dir = source.parent().unwrap_or(Path::new("."));
+        let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
 
         for line in reader.lines() {
             let line = line?;
@@ -518,7 +518,7 @@ taobao.com @cn
         regexps: &[&str],
     ) -> DomainMatcher {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
-        DomainMatcher::new(DomainList {
+        DomainMatcher::new(&DomainList {
             domains: strings(domains),
             domain_suffixes: strings(suffixes),
             keywords: strings(keywords),
