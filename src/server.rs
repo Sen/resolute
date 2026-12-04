@@ -358,21 +358,21 @@ async fn answer<R: Into<Reply>>(
     let response = match reply {
         Reply::Message(response) => response,
         Reply::Wire(bytes) if bytes.len() <= limit => return Some(bytes),
-        // Too large for the client: cut like any reply (its signature cannot survive that).
-        // One that does not parse is cut to its header, with the upstream's rcode: the
-        // change may be applied, and the client still gets the whole reply over TCP.
-        Reply::Wire(bytes) => Message::from_vec(&bytes).unwrap_or_else(|e| {
+        // Too large for the client: cut to its header, with the upstream's rcode, so the
+        // client asks again over TCP. Never re-encoded, which could change the bytes a
+        // TSIG or SIG(0) signature covers and still fit.
+        Reply::Wire(bytes) => {
             debug!(
-                "Failed to parse a {}-byte relayed reply: {}",
+                "Cutting a {}-byte relayed reply to the client's {}-byte limit",
                 bytes.len(),
-                e
+                limit
             );
             let rcode = Header::from_bytes(&bytes)
                 .map_or(ResponseCode::ServFail, |header| header.response_code());
             let mut cut = error_response(&request, rcode);
             cut.set_truncated(true);
-            cut
-        }),
+            return encode(&cut);
+        }
     };
     let bytes = encode(&response)?;
     if bytes.len() <= limit {
@@ -418,6 +418,7 @@ mod tests {
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::rdata::opt::EdnsOption;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
     use std::str::FromStr;
 
     fn request_bytes() -> Vec<u8> {
@@ -636,19 +637,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_relayed_reply_too_large_to_parse_is_cut_to_its_header() {
-        let mut relayed = vec![0x03, 0x09, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
-        relayed.resize(600, 0xff);
-        let bytes = answer(&request_bytes(), Transport::Udp, async |_: &Message| {
-            Ok(Reply::Wire(relayed))
-        })
-        .await
-        .unwrap();
-        let reply = Message::from_vec(&bytes).unwrap();
-        assert_eq!(
-            (reply.id(), reply.response_code(), reply.truncated()),
-            (777, ResponseCode::NoError, true)
-        );
+    async fn test_relayed_reply_too_large_is_cut_to_its_header_parsed_or_not() {
+        let request = Message::from_vec(&request_bytes()).unwrap();
+        let mut unparsable = vec![0x03, 0x09, 0x84, 0x05, 0, 0, 0, 1, 0, 0, 0, 0];
+        unparsable.resize(600, 0xff);
+        // Parses, and sent without name compression: re-encoded, it would fit in 512 bytes
+        let mut parsable = large_response(&request);
+        let mut answers = parsable.take_answers();
+        answers.truncate(20);
+        parsable.add_answers(answers);
+        parsable.set_response_code(ResponseCode::Refused);
+        assert!(parsable.to_vec().unwrap().len() <= 512);
+        let mut uncompressed = Vec::new();
+        let mut encoder = BinEncoder::new(&mut uncompressed);
+        encoder.set_canonical_names(true);
+        parsable.emit(&mut encoder).unwrap();
+        let parsable = uncompressed;
+        for relayed in [unparsable, parsable] {
+            assert!(relayed.len() > 512);
+            let bytes = answer(&request_bytes(), Transport::Udp, async |_: &Message| {
+                Ok(Reply::Wire(relayed))
+            })
+            .await
+            .unwrap();
+            let reply = Message::from_vec(&bytes).unwrap();
+            assert_eq!(
+                (reply.id(), reply.response_code(), reply.truncated()),
+                (777, ResponseCode::Refused, true)
+            );
+            assert!(reply.answers().is_empty());
+        }
     }
 
     #[tokio::test]
