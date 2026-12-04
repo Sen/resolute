@@ -9,7 +9,7 @@ Resolute forwards queries to named upstreams over DNS over HTTPS (`type = "doh"`
 - `upstream-dot-reuse` keeps up to 4 idle DoT connections per upstream for 30 seconds and reuses them. A reused connection the server already closed is retried once on a new connection.
 - `upstream-timeout` answers SERVFAIL when an upstream accepts the connection but never replies.
 - `upstream-rate-limit` sends at most `max_qps` queries per second to an upstream (per upstream and proxy). An upstream over it is passed over without a query (overflow) and the next upstream in the rule's order is asked. When every upstream in the order is full, the query gets SERVFAIL.
-- `upstream-failover` tries a rule's `upstream = [...]` list in order. A failed attempt (error, SERVFAIL, REFUSED, or no reply within `[server] attempt_timeout_ms`, default 2000) moves on to the next upstream. The last upstream gets the full 10 seconds. A non-standard query, such as an UPDATE (`nsupdate`), goes to the first upstream only.
+- `upstream-failover` tries a rule's `upstream = [...]` list in order. A failed attempt (error, SERVFAIL, REFUSED, or no reply within `[server] attempt_timeout_ms`, default 2000) moves on to the next upstream. The last upstream gets the full 10 seconds. A non-standard query, such as an UPDATE (`nsupdate`), passes over rate-limited upstreams but goes to the first upstream it is sent to only; with `RATELIMIT=1`, use up cloudflare's 2 tokens with two `example.org` queries and an UPDATE for zone `example.org` logs `-> google via direct (after cloudflare: rate limited)`.
 - `upstream-proxy` sends upstream traffic through `[proxies.*]`. A rule-level `proxy` overrides the upstream's proxy.
 
 ## How to get to it (user POV)

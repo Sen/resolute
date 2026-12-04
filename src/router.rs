@@ -52,11 +52,6 @@ impl UpstreamOrder {
         (&self.earlier, &self.last)
     }
 
-    /// Only the first route, as the last and only one to ask.
-    fn first(&self) -> RouteSpan<'_> {
-        (&[], self.earlier.first().unwrap_or(&self.last))
-    }
-
     /// The part of this order a GeoIP check asks for an answer `answered` gave, and whether
     /// the order goes on to `answered`'s destination after it: asking that again would
     /// repeat the query, so the answer stands instead. `None` when the order starts there.
@@ -801,12 +796,18 @@ impl Router {
             .as_ref()
             .map(|m| format!("{}:{}", m.match_type, m.matched_value));
         // Only a standard query is safe to send twice. Anything else, such as an UPDATE,
-        // goes to the first upstream alone, with no failover and no GeoIP check: that
-        // upstream may have applied the change, and another must not apply it again.
+        // goes to the first upstream it is sent to alone, with no failover and no GeoIP
+        // check: that upstream may have applied the change, and another must not apply it
+        // again. Upstreams over their rate limit are still passed over, as nothing is sent.
         let is_query = request.op_code() == OpCode::Query;
-        let routes = if is_query { order.all() } else { order.first() };
-        let asked = self.ask(routes, true, request, &log_miss).await;
+        let asked = self
+            .ask(order.all(), true, is_query, request, &log_miss)
+            .await;
         let mut route_record = describe_route(&asked, rule_index, matched);
+        if !is_query {
+            // `Route::query` sends no ECS with it
+            route_record.ecs = None;
+        }
         let taken = asked.route;
         let mut response = match asked.outcome {
             Outcome::Answered(response) => response,
@@ -838,7 +839,7 @@ impl Router {
             && let Some((routes, reaches)) = check.order.before(taken)
         {
             let check_started = Instant::now();
-            let checked = self.ask(routes, !reaches, request, &log_miss).await;
+            let checked = self.ask(routes, !reaches, true, request, &log_miss).await;
             let matched = Some(format!("geoip:!{}", check.country));
             let checked_record = describe_route(&checked, None, matched);
             // The time covers the whole check; the reason is the last upstream's.
@@ -913,22 +914,32 @@ impl Router {
     /// over without a query (overflow); a failed attempt moves on to the next upstream
     /// (failover). `last_answers` is false when the answer being checked follows the last
     /// route, as for a GeoIP check: the last route then gets the attempt timeout too.
+    /// Without `failover`, the first route the query is sent to is the last one asked,
+    /// with no attempt timeout, and its reply or error is the outcome.
     async fn ask<'a>(
         &self,
         (earlier, last): RouteSpan<'a>,
         last_answers: bool,
+        failover: bool,
         request: &Message,
         log_miss: impl Fn(&Route, &Miss),
     ) -> Asked<'a> {
         let mut passed_over = String::new();
         let mut sent = false;
         for route in earlier {
-            match self.attempt(route, request, false).await {
+            match self.attempt(route, request, !failover).await {
                 Ok(response) => {
                     return Asked {
                         route,
                         passed_over,
                         outcome: Outcome::Answered(response),
+                    };
+                }
+                Err(Miss::Failed { error, .. }) if !failover => {
+                    return Asked {
+                        route,
+                        passed_over,
+                        outcome: Outcome::Failed(error),
                     };
                 }
                 Err(miss) => {
@@ -2176,6 +2187,29 @@ url = "https://c.invalid/dns-query"
             ]
         );
         assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+    }
+
+    #[tokio::test]
+    async fn test_an_update_passes_over_a_full_upstream_and_logs_no_ecs() {
+        let b = "edns_client_ip = \"192.0.2.1\"";
+        let config = order_config(["max_qps = 1", b, ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[]);
+        let _ = resolve_once(&router, &records, "one.rule.test.").await;
+        let mut update = request(2, "two.rule.test.");
+        update.set_op_code(OpCode::Update);
+
+        router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
+
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+        let route = records.try_recv().unwrap().route.unwrap();
+        assert_eq!(
+            (
+                route.upstream.as_str(),
+                route.passed_over.as_deref(),
+                &route.ecs
+            ),
+            ("b", Some("a: rate limited"), &None)
+        );
     }
 
     #[tokio::test]
