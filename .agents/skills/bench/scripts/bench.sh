@@ -128,6 +128,17 @@ start_resolute() {
 
 dnsperf_field() { awk -v key="$1" -F: '$1 ~ key { split($2, v, " "); print v[1]; exit }' "$2"; }
 
+# Die unless dnsperf output file $2 completed queries and every response was NOERROR.
+# The fake upstream answers every query NOERROR, so any other code (a SERVFAIL from a
+# failed upstream) means the run did not do the work it claims to. $1 names the run.
+check_all_noerror() {
+  local what="$1" file="$2" completed noerror
+  completed="$(dnsperf_field 'Queries completed' "$file")"
+  [[ -n "$completed" && "$completed" -gt 0 ]] || die "$what completed no queries; see $file"
+  noerror="$(awk '/Response codes:/ { for (i = 1; i < NF; i++) if ($i == "NOERROR") { print $(i + 1); exit } }' "$file")"
+  [[ "${noerror:-0}" -eq "$completed" ]] || die "$what: only ${noerror:-0} of $completed responses were NOERROR; see $file"
+}
+
 # One run of one scenario on a fresh process; appends a row to summary.tsv.
 run_once() {
   local out="$1" scenario="$2" round="$3" fake_port="$4" mmdb="$5"
@@ -141,8 +152,14 @@ run_once() {
   local args=(-s 127.0.0.1 -p "$port" -l "$DURATION")
   case "$scenario" in
     hit|hit-max|tcp)
-      # Warm the cache with every name, then query them over and over
-      dnsperf "${args[@]}" -d "$DATA/hit.txt" -n 1 -q 100 > /dev/null
+      # Warm the cache with every name, then query them over and over. A name not sent
+      # (the -l limit), lost, or not answered NOERROR is not cached, and the run would
+      # measure misses.
+      dnsperf "${args[@]}" -d "$DATA/hit.txt" -n 1 -q 100 > "$dir/warmup.txt" 2>&1
+      check_all_noerror "$scenario run $round warm-up" "$dir/warmup.txt"
+      local names=$(( $(wc -l < "$DATA/hit.txt") ))
+      [[ "$(dnsperf_field 'Queries completed' "$dir/warmup.txt")" -eq "$names" ]] \
+        || die "$scenario run $round warm-up did not answer all $names names; see $dir/warmup.txt"
       args+=(-d "$DATA/hit.txt")
       case "$scenario" in
         hit) args+=(-c 1 -q 2) ;;
@@ -171,12 +188,7 @@ run_once() {
   qps="$(dnsperf_field 'Queries per second' "$dir/dnsperf.txt")"
   latency="$(dnsperf_field 'Average Latency' "$dir/dnsperf.txt")"
   runtime="$(dnsperf_field 'Run time' "$dir/dnsperf.txt")"
-  [[ -n "$completed" && "$completed" -gt 0 ]] || die "$scenario run $round completed no queries; see $dir/dnsperf.txt"
-  # The fake upstream answers every query NOERROR, so any other code (a SERVFAIL from a
-  # failed upstream) means the run did not measure the work it claims to.
-  local noerror
-  noerror="$(awk '/Response codes:/ { for (i = 1; i < NF; i++) if ($i == "NOERROR") { print $(i + 1); exit } }' "$dir/dnsperf.txt")"
-  [[ "${noerror:-0}" -eq "$completed" ]] || die "$scenario run $round: only ${noerror:-0} of $completed responses were NOERROR; see $dir/dnsperf.txt"
+  check_all_noerror "$scenario run $round" "$dir/dnsperf.txt"
   awk -v s="$scenario" -v r="$round" -v q="$qps" -v l="$latency" -v c="$completed" -v lo="$lost" \
       -v cpu="$(awk -v a="$cpu_before" -v b="$cpu_after" 'BEGIN { print b - a }')" -v t="$runtime" -v m="$rss" \
     'BEGIN { printf "%s\t%s\t%.0f\t%.3f\t%d\t%d\t%.2f\t%.0f\t%s\n", s, r, q, l * 1000, c, lo, cpu * 1e6 / c, cpu * 100 / t, m }' \
