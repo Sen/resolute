@@ -40,7 +40,7 @@ struct IdleConnection {
 }
 
 /// A SOCKS5 proxy a DoT connection goes through.
-struct Socks5Proxy {
+pub(crate) struct Socks5Proxy {
     /// `host:port`, safe to log
     addr: String,
     /// User and password, from the URL's user info
@@ -50,7 +50,7 @@ struct Socks5Proxy {
 impl Socks5Proxy {
     /// Parse `socks5://[user:password@]host:port`. Errors never quote the URL, which may
     /// hold a password.
-    fn parse(url: &str) -> Result<Self> {
+    pub(crate) fn parse(url: &str) -> Result<Self> {
         let url = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL: {e}"))?;
         let host = url.host_str().context("no host")?;
         // 1080 when none is given, as reqwest does for a DoH upstream's SOCKS5 proxy

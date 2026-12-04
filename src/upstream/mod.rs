@@ -3,6 +3,8 @@
 mod doh;
 mod dot;
 
+pub(crate) use dot::Socks5Proxy;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use hickory_proto::op::Message;

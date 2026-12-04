@@ -9,6 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use crate::upstream::Socks5Proxy;
+
 /// Root configuration structure
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -723,6 +725,25 @@ impl Config {
             }
         }
 
+        // A DoT upstream connects only through SOCKS5. Checked here, before any download,
+        // with the same choice of proxy the router makes: the rule's or [default]'s, else
+        // the upstream's own (the GeoIP check's upstreams always use their own).
+        for (idx, rule) in self.rules.iter().enumerate() {
+            self.validate_dot_proxies(
+                &format!("Rule #{}", idx + 1),
+                &rule.upstream,
+                rule.proxy.as_ref(),
+            )?;
+        }
+        self.validate_dot_proxies(
+            "[default]",
+            &self.default.upstream,
+            self.default.proxy.as_ref(),
+        )?;
+        if let Some(check) = &self.default.geoip_check {
+            self.validate_dot_proxies("[default.geoip_check]", &check.upstream, None)?;
+        }
+
         if let Some(name) = self
             .upstreams
             .iter()
@@ -789,6 +810,42 @@ impl Config {
             if !seen.insert(name) {
                 anyhow::bail!("{} lists upstream '{}' twice", owner, name);
             }
+        }
+        Ok(())
+    }
+
+    /// Check that every DoT upstream in `order` goes through no proxy or a valid SOCKS5 one, with
+    /// `proxy_override` (a rule's or [default]'s) in place of the upstream's own. The proxy
+    /// and upstream names are known to exist.
+    fn validate_dot_proxies(
+        &self,
+        owner: &str,
+        order: &[String],
+        proxy_override: Option<&String>,
+    ) -> Result<()> {
+        for name in order {
+            let upstream = &self.upstreams[name];
+            let Some(proxy_name) = proxy_override.or_else(|| upstream.proxy()) else {
+                continue;
+            };
+            if !matches!(upstream, UpstreamConfig::Dot { .. }) {
+                continue;
+            }
+            let proxy = &self.proxies[proxy_name];
+            if !matches!(proxy.parse_url()?, ProxyType::Socks5(_)) {
+                anyhow::bail!(
+                    "{}: DoT upstream '{}' cannot use proxy '{}': DoT supports only socks5:// proxies",
+                    owner,
+                    name,
+                    proxy_name
+                );
+            }
+            Socks5Proxy::parse(&proxy.url).with_context(|| {
+                format!(
+                    "{}: DoT upstream '{}' cannot use proxy '{}'",
+                    owner, name, proxy_name
+                )
+            })?;
         }
         Ok(())
     }
@@ -1132,6 +1189,75 @@ upstream = "alidns"
             let error = format!("{:#}", reqwest_proxy(url).unwrap_err());
             assert!(!error.contains("s3"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_dot_upstream_routed_through_a_non_socks5_proxy_is_rejected() {
+        let base = "[server]\nlisten = \"127.0.0.1:53\"\n\n[geoip]\npath = \"/db.mmdb\"\n\n\
+                    [proxies.web]\nurl = \"http://127.0.0.1:8080\"\noutbound_ip = \"192.0.2.1\"\n\n\
+                    [proxies.sock]\nurl = \"socks5://127.0.0.1:1080\"\noutbound_ip = \"192.0.2.1\"\n\n\
+                    [upstreams.doh]\ntype = \"doh\"\nurl = \"https://1.1.1.1/dns-query\"\n\n\
+                    [upstreams.dot]\ntype = \"dot\"\nserver = \"1.1.1.1:853\"\n\
+                    hostname = \"one.one.one.one\"\n";
+        for (setup, expected) in [
+            (
+                "[[rules]]\ndomain = [\"a.test\"]\nupstream = [\"doh\", \"dot\"]\n\
+                 proxy = \"web\"\n\n[default]\nupstream = \"doh\"\n",
+                Some("Rule #1: DoT upstream 'dot' cannot use proxy 'web'"),
+            ),
+            (
+                "[default]\nupstream = \"dot\"\nproxy = \"web\"\n",
+                Some("[default]: DoT upstream 'dot' cannot use proxy 'web'"),
+            ),
+            (
+                "[default]\nupstream = \"doh\"\nproxy = \"web\"\n\n\
+                 [default.geoip_check]\ncountry = \"CN\"\nupstream = \"dot\"\n",
+                None,
+            ),
+            (
+                "[default]\nupstream = [\"doh\", \"dot\"]\nproxy = \"sock\"\n",
+                None,
+            ),
+        ] {
+            let result = Config::parse(&format!("{base}{setup}"));
+            match expected {
+                Some(expected) => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(expected), "{err}");
+                }
+                None => {
+                    result.unwrap();
+                }
+            }
+        }
+        // A SOCKS5 proxy a DoT upstream cannot log in to
+        let err = format!(
+            "{:#}",
+            Config::parse(&format!(
+                "{}[default]\nupstream = \"dot\"\nproxy = \"sock\"\n",
+                base.replace("socks5://127", "socks5://alice@127")
+            ))
+            .unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "[default]: DoT upstream 'dot' cannot use proxy 'sock': a user without a password"
+            ),
+            "{err}"
+        );
+
+        // The upstream's own proxy, used where nothing overrides it
+        let own = base.replace("hostname = ", "proxy = \"web\"\nhostname = ");
+        let err = Config::parse(&format!(
+            "{own}[default.geoip_check]\ncountry = \"CN\"\nupstream = \"dot\"\n\n\
+             [default]\nupstream = \"doh\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("[default.geoip_check]: DoT upstream 'dot'"),
+            "{err}"
+        );
     }
 
     #[test]
