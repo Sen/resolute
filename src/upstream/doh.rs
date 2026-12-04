@@ -7,6 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
+use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Response, StatusCode};
 use std::time::Duration;
 use tracing::{debug, trace};
@@ -61,7 +62,7 @@ impl DohClient {
 
         self.client
             .get(&url)
-            .header("Accept", "application/dns-message")
+            .header("Accept", DNS_MESSAGE)
             .send()
             .await
             .context("DOH GET request failed")
@@ -77,8 +78,8 @@ impl DohClient {
 
         self.client
             .post(&self.url)
-            .header("Content-Type", "application/dns-message")
-            .header("Accept", "application/dns-message")
+            .header("Content-Type", DNS_MESSAGE)
+            .header("Accept", DNS_MESSAGE)
             .body(wire_format)
             .send()
             .await
@@ -92,6 +93,9 @@ const POST_REJECTED: [StatusCode; 3] = [
     StatusCode::UNSUPPORTED_MEDIA_TYPE,
     StatusCode::NOT_IMPLEMENTED,
 ];
+
+/// The media type of a DNS message over HTTPS (RFC 8484)
+const DNS_MESSAGE: &str = "application/dns-message";
 
 /// The DNS message in a DoH reply, or an error for any non-success status.
 async fn read_message(response: Response) -> Result<Message> {
@@ -136,11 +140,24 @@ impl UpstreamClient for DohClient {
     }
 
     /// POST only: a GET may be cached, replayed, or logged with the whole message,
-    /// signature included, in its URL.
+    /// signature included, in its URL. The reply is passed on unparsed, so its media type
+    /// is what says it is DNS (a captive portal answers 200 with a web page).
     async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>> {
         debug!("[{}] DOH relay of a {}-byte message", self.name, wire.len());
         let response = self.send_post(wire).await?;
-        Ok(read_body(response).await?.to_vec())
+        let media_type = response.headers().get(CONTENT_TYPE).cloned();
+        let body = read_body(response).await?;
+        let essence = media_type
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or("").trim());
+        if !essence.is_some_and(|essence| essence.eq_ignore_ascii_case(DNS_MESSAGE)) {
+            anyhow::bail!(
+                "DOH reply is not a DNS message (Content-Type: {:?})",
+                media_type
+            );
+        }
+        Ok(body.to_vec())
     }
 
     fn name(&self) -> &str {
@@ -192,6 +209,16 @@ mod tests {
         let url = format!("http://{}/dns-query", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, seen)
+    }
+
+    #[tokio::test]
+    async fn test_a_relayed_reply_that_is_not_a_dns_message_is_refused() {
+        let (url, _seen) = fake_server(StatusCode::OK).await;
+        let client = DohClient::new("fake".to_string(), url).unwrap();
+
+        let err = client.relay(vec![0; 12]).await.unwrap_err();
+
+        assert!(err.to_string().contains("not a DNS message"), "{err}");
     }
 
     #[tokio::test]

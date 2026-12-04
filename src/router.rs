@@ -1,7 +1,7 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Header, Message, Query, ResponseCode};
+use hickory_proto::op::{Header, Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hickory_proto::serialize::binary::BinDecodable;
 use std::collections::HashMap;
@@ -724,13 +724,19 @@ impl Router {
             rate_limited: taken.is_none(),
         };
 
-        // Only the header is read: the reply goes back whatever the rest holds
+        // The reply goes back whatever the rest of it holds, once its header says it is one
         let replied = match taken {
             Some(route) => Some(
                 async {
                     let reply = route.endpoint.client.relay(wire.to_vec()).await?;
                     let header = Header::from_bytes(&reply).context("Reply too short")?;
-                    anyhow::Ok((reply, header.response_code()))
+                    if header.message_type() != MessageType::Response {
+                        anyhow::bail!("Reply is not a DNS response");
+                    }
+                    // The full rcode, EDNS bits included, when the reply parses
+                    let rcode = Message::from_vec(&reply)
+                        .map_or_else(|_| header.response_code(), |reply| reply.response_code());
+                    anyhow::Ok((reply, rcode))
                 }
                 .await,
             ),
@@ -1989,6 +1995,8 @@ upstream = "check"
         ReplyWithoutZone,
         /// Never reply
         Hang,
+        /// Reply with a body that is not a DNS message, as a captive portal may
+        NotDns,
         /// Answer after this many milliseconds
         AnswerAfter(u64),
     }
@@ -2007,7 +2015,7 @@ upstream = "check"
             let mut response = message.clone();
             response.set_message_type(hickory_proto::op::MessageType::Response);
             match self.script {
-                Script::Fail => anyhow::bail!("connection refused"),
+                Script::Fail | Script::NotDns => anyhow::bail!("connection refused"),
                 Script::Hang => std::future::pending().await,
                 Script::Reply(rcode) => {
                     response.set_response_code(rcode);
@@ -2030,12 +2038,20 @@ upstream = "check"
         }
 
         /// Echoes the bytes back as a response (QR set), so a test sees what was sent,
-        /// unless the script says to fail, hang, or reply without a zone.
+        /// unless the script says otherwise.
         async fn relay(&self, wire: Vec<u8>) -> Result<Vec<u8>> {
             self.calls.lock().unwrap().push(self.label.clone());
             match self.script {
                 Script::Fail => anyhow::bail!("connection refused"),
                 Script::Hang => std::future::pending().await,
+                Script::NotDns => Ok(b"<html>Sign in to continue</html>".to_vec()),
+                Script::Reply(rcode) => {
+                    let mut reply = Message::from_vec(&wire)?;
+                    reply.set_message_type(hickory_proto::op::MessageType::Response);
+                    reply.set_edns(Edns::new());
+                    reply.set_response_code(rcode);
+                    Ok(reply.to_vec()?)
+                }
                 Script::ReplyWithoutZone => {
                     let mut reply = Message::from_vec(&wire)?;
                     reply.set_message_type(hickory_proto::op::MessageType::Response);
@@ -2335,6 +2351,30 @@ url = "https://c.invalid/dns-query"
 
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!((reply.id(), reply.queries().len()), (7, 0));
+    }
+
+    #[tokio::test]
+    async fn test_a_relayed_reply_that_is_not_dns_is_a_failure() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, _log, records) = scripted_router(&config, &[("a", Script::NotDns)]);
+
+        let err = relay(&router, &update(1, "x.rule.test."))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("not a DNS response"), "{err}");
+        assert_eq!(records.try_recv().unwrap().rcode, "ServFail");
+    }
+
+    #[tokio::test]
+    async fn test_a_relayed_reply_is_logged_with_its_extended_rcode() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, _log, records) =
+            scripted_router(&config, &[("a", Script::Reply(ResponseCode::BADCOOKIE))]);
+
+        relay(&router, &update(1, "x.rule.test.")).await.unwrap();
+
+        assert_eq!(records.try_recv().unwrap().rcode, "BADCOOKIE");
     }
 
     #[tokio::test]

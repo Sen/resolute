@@ -1,7 +1,7 @@
 //! UDP/TCP DNS server implementation.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Header, Message, OpCode, ResponseCode};
+use hickory_proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::opt::OPT;
 use hickory_proto::serialize::binary::BinDecodable;
 use socket2::{Domain, Socket, Type};
@@ -317,8 +317,8 @@ async fn dispatch(
 /// client hears back instead of timing out. A reply larger than the client accepts over
 /// UDP is cut to its header, question, and an OPT without options, with TC set, so the
 /// client retries over TCP. A relayed reply goes back as it is when it fits.
-/// Returns `None` only when there is nothing to reply to (no readable header) or the
-/// reply cannot be serialized.
+/// Returns `None` only when there is nothing to reply to (no readable header, or a
+/// response) or the reply cannot be serialized.
 async fn answer<R: Into<Reply>>(
     data: &[u8],
     transport: Transport,
@@ -329,6 +329,9 @@ async fn answer<R: Into<Reply>>(
         Err(e) => {
             warn!("Failed to parse DNS message: {}", e);
             let header = Header::from_bytes(data).ok()?;
+            if header.message_type() == MessageType::Response {
+                return None;
+            }
             return encode(&Message::error_msg(
                 header.id(),
                 header.op_code(),
@@ -336,6 +339,13 @@ async fn answer<R: Into<Reply>>(
             ));
         }
     };
+    // A response is never answered (nor one that fails to parse, above): replying to it
+    // could start a loop, and forwarding it would spend an upstream's rate limit on a
+    // stray packet.
+    if request.message_type() == MessageType::Response {
+        debug!("Dropping a DNS response sent as a query");
+        return None;
+    }
     let reply = match resolve(&request).await {
         Ok(reply) => reply.into(),
         Err(e) => {
@@ -348,8 +358,21 @@ async fn answer<R: Into<Reply>>(
     let response = match reply {
         Reply::Message(response) => response,
         Reply::Wire(bytes) if bytes.len() <= limit => return Some(bytes),
-        // Too large for the client: cut like any reply (its signature cannot survive that)
-        Reply::Wire(bytes) => Message::from_vec(&bytes).ok()?,
+        // Too large for the client: cut like any reply (its signature cannot survive that).
+        // One that does not parse is cut to its header, with the upstream's rcode: the
+        // change may be applied, and the client still gets the whole reply over TCP.
+        Reply::Wire(bytes) => Message::from_vec(&bytes).unwrap_or_else(|e| {
+            debug!(
+                "Failed to parse a {}-byte relayed reply: {}",
+                bytes.len(),
+                e
+            );
+            let rcode = Header::from_bytes(&bytes)
+                .map_or(ResponseCode::ServFail, |header| header.response_code());
+            let mut cut = error_response(&request, rcode);
+            cut.set_truncated(true);
+            cut
+        }),
     };
     let bytes = encode(&response)?;
     if bytes.len() <= limit {
@@ -391,7 +414,7 @@ pub(crate) fn error_response(request: &Message, rcode: ResponseCode) -> Message 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::op::Query;
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::rdata::opt::EdnsOption;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -597,6 +620,49 @@ mod tests {
         })
         .await;
         assert_eq!(bytes, Some(relayed));
+    }
+
+    #[tokio::test]
+    async fn test_a_response_gets_no_reply_and_goes_nowhere() {
+        let mut response = Message::from_vec(&request_bytes()).unwrap();
+        response.set_message_type(MessageType::Response);
+        let reply = answer(
+            &response.to_vec().unwrap(),
+            Transport::Udp,
+            async |_: &Message| -> Result<Message> { panic!("resolved") },
+        )
+        .await;
+        assert!(reply.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_relayed_reply_too_large_to_parse_is_cut_to_its_header() {
+        let mut relayed = vec![0x03, 0x09, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        relayed.resize(600, 0xff);
+        let bytes = answer(&request_bytes(), Transport::Udp, async |_: &Message| {
+            Ok(Reply::Wire(relayed))
+        })
+        .await
+        .unwrap();
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(
+            (reply.id(), reply.response_code(), reply.truncated()),
+            (777, ResponseCode::NoError, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_response_that_fails_to_parse_gets_no_reply() {
+        let mut packet = request_bytes();
+        packet[2] |= 0x80;
+        packet.truncate(packet.len() - 2);
+        let reply = answer(
+            &packet,
+            Transport::Udp,
+            async |_: &Message| -> Result<Message> { panic!("resolved") },
+        )
+        .await;
+        assert!(reply.is_none());
     }
 
     #[tokio::test]
