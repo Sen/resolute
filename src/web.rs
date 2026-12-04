@@ -439,8 +439,8 @@ impl From<LogEntry> for Row {
                     "{} via {}{}",
                     route.upstream,
                     route.proxy.as_deref().unwrap_or("direct"),
-                    match &route.overflow_from {
-                        Some(from) => format!(" · overflow from {from}"),
+                    match &route.passed_over {
+                        Some(passed_over) => format!(" · after {passed_over}"),
                         None => String::new(),
                     }
                 )),

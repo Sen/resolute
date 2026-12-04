@@ -26,7 +26,7 @@ WEB=1 WEB_USER=admin WEB_PASS=s3cret $V launch  # ...with Basic Auth
 WEB=1 BROKEN=1 $V launch  # also add a last rule sending broken.test to an unreachable upstream
 GEOCHECK=1 $V launch # add [default.geoip_check]: default answers with no CN address are asked again of cloudflare
 STALL=1 $V launch    # add a last rule sending stalled.test to a DoT upstream that never replies
-RATELIMIT=1 $V launch # cloudflare: max_qps = 2, fallback google; google: max_qps = 2 (see features/upstreams.md)
+RATELIMIT=1 $V launch # cloudflare and google: max_qps = 2; rule #4 tries [cloudflare, google] (see features/upstreams.md)
 NOCACHE=1 $V launch  # [cache] enabled = false (see features/cache.md, request coalescing)
 ```
 
@@ -47,10 +47,10 @@ The generated config's rules, which every feature file refers to:
 | 1 | `domain = ["example.com"]` | `cloudflare` (DoH 1.1.1.1) |
 | 2 | `domain_suffix = [".cn"]` | `alidns` (DoH 223.5.5.5) |
 | 3 | `domain_keyword = ["myaddr"]` | `google` (DoH 8.8.8.8, ECS `120.76.0.0/14`) |
-| 4 | `domain_list_file` with `domain:example.org` and `full:www.example.net` | `cloudflare` |
+| 4 | `domain_list_file` with `domain:example.org` and `full:www.example.net` | `cloudflare` (`["cloudflare", "google"]` with `RATELIMIT=1`) |
 | 5 | only with `DOT=1`: `domain = ["one.one.one.one"]` | `cloudflare_dot` (DoT 1.1.1.1:853) |
-| last, only with `BROKEN=1` | `domain = ["broken.test"]` | `broken` (DoH `127.0.0.1:1`, always refused) |
-| last, only with `STALL=1` | `domain = ["stalled.test"]` | `stalled` (DoT to a local tarpit that accepts TCP and never sends a byte; `stop` kills it) |
+| last two, only with `BROKEN=1` | `domain = ["broken.test"]`, then `domain = ["failover.test"]` | `broken` (DoH `127.0.0.1:1`, always refused), then `["broken", "cloudflare"]` |
+| last two, only with `STALL=1` | `domain = ["stalled.test"]`, then `domain = ["stalled-failover.test"]` | `stalled` (DoT to a local tarpit that accepts TCP and never sends a byte; `stop` kills it), then `["stalled", "cloudflare"]` |
 | default | anything else | `alidns` |
 
 ## Doctor
@@ -74,7 +74,7 @@ The handle to assert on is the router's log line for each query:
 ```
 <name> <TYPE> [rule#N <match_type>:<value>] -> <upstream> via <proxy|direct> [ECS:<subnet|none>] => <ip>(<country>), ...
 <name> <TYPE> [default] -> <upstream> via direct [ECS:none] => ...
-<name> <TYPE> [rule#N ...] -> <fallback> via <proxy|direct> (overflow from <upstream>) [ECS:...] => ...
+<name> <TYPE> [rule#N ...] -> <upstream> via <proxy|direct> (after <upstream>: <reason>, ...) [ECS:...] => ...
 <name> <TYPE> [CACHE] => ...
 <name> <TYPE> [COALESCED] => ...
 ```

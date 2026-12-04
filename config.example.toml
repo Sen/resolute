@@ -9,6 +9,10 @@
 listen = ["0.0.0.0:5353", "[::]:5353"]
 # Log level: trace, debug, info, warn, error
 log_level = "info"
+# How long to wait for an upstream before trying the next one in a rule's upstream
+# list (milliseconds, 1 to 9999). The last upstream in a list always gets the full
+# 10 seconds.
+# attempt_timeout_ms = 2000
 
 [geoip]
 # GeoIP database configuration - choose ONE of the following options:
@@ -139,10 +143,9 @@ url = "https://223.5.5.5/dns-query"
 # No proxy = direct connection
 edns_client_ip = "local"            # Use local IP for domestic queries
 # AliDNS throttles one IP above about 20 queries per second; stay below it.
-# Queries over max_qps go to the fallback upstream, with its own proxy, ECS, and max_qps.
-# Without max_qps an upstream has no limit; a fallback needs max_qps.
+# Queries over max_qps go to the next upstream in the rule's upstream list.
+# Without max_qps an upstream has no limit.
 max_qps = 15
-fallback = "dnspod"
 
 # Tencent DNS (China) - direct connection
 # A direct upstream is written as an IP: a hostname such as doh.pub would be looked up
@@ -169,9 +172,11 @@ edns_client_ip = "local"
 # -------------------------------------------------------------
 
 # Use domain-list-community for China domains (recommended)
+# A list is tried in order: a query moves on to dnspod when alidns fails, does not
+# answer within attempt_timeout_ms, or is over its max_qps.
 [[rules]]
 domain_list = ["cn"]  # Loads from v2fly/domain-list-community
-upstream = "alidns"
+upstream = ["alidns", "dnspod"]
 
 # Alternative: manually specify China domains (if you prefer not to download)
 # [[rules]]
@@ -192,7 +197,7 @@ upstream = "alidns"
 # Option 1: Use domain-list-community (comprehensive list)
 [[rules]]
 domain_list = ["geolocation-!cn"]  # All non-China domains
-upstream = "cloudflare"
+upstream = ["cloudflare", "google"]
 
 # Option 2: Or specify individual services
 # [[rules]]
@@ -225,13 +230,13 @@ proxy = "hk"                        # Override: use HK proxy
 edns_client_ip = "proxy"
 
 # ============================================================================
-# Default/Fallback Configuration
+# Default Configuration
 # Used when no domain rules match the query
 # ============================================================================
 
 [default]
-# Default upstream (used when no rule matches)
-upstream = "alidns"
+# Default upstream, or a list tried in order (used when no rule matches)
+upstream = ["alidns", "dnspod"]
 # Default proxy (optional, will use upstream's default if not set)
 # proxy = "us"
 # Default EDNS client IP mode: "none", "local", "proxy", or IP address

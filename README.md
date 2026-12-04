@@ -11,6 +11,7 @@ A DNS proxy with DoH/DoT support, EDNS Client Subnet, and a GeoIP check on answe
 - **IPv4/IPv6 Dual-Stack** - Listen on both IPv4 and IPv6 addresses
 - **EDNS Client Subnet** - Pass client IP for better CDN routing
 - **GeoIP Check** - Ask another upstream when a domain no rule covers resolves outside your country
+- **Upstream Failover** - List upstreams in order; a query moves on when one fails, times out, or is over its rate limit
 - **Domain Rules** - Support for v2fly/domain-list-community
 - **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding
 - **DNS Caching** - Reduce latency and upstream load, optionally answering from expired entries while refreshing them
@@ -62,6 +63,7 @@ listen = "127.0.0.1:5353"
 listen = ["0.0.0.0:53", "[::]:53"]
 
 log_level = "info"  # trace, debug, info, warn, error
+attempt_timeout_ms = 2000  # see Upstream Order
 
 [geoip]
 url = "https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mmdb"
@@ -93,30 +95,48 @@ edns_client_ip = "local"  # needs [default] local_ip
 
 Write a direct upstream's address as an IP, as above. Resolute looks up a hostname in a DoH `url` or a DoT `server` through the system resolver. If the system resolver is Resolute itself, the lookup comes back to Resolute, which may route it to that same upstream and loop until it times out. A hostname is safe when the upstream goes through a proxy (SOCKS5 or HTTP for DoH, SOCKS5 for DoT), because the proxy looks it up.
 
+### Upstream Order
+
+`upstream` in a rule, in `[default]`, and in `[default.geoip_check]` is one upstream name or a list of them. A list is tried in order:
+
+```toml
+[[rules]]
+domain_list = ["geolocation-!cn"]
+upstream = ["cloudflare", "google"]
+```
+
+- A query goes to the first upstream. When that attempt fails, it moves on to the next one (failover). A failure is a connection or TLS error, an HTTP error status, a reply that cannot be read, a SERVFAIL or REFUSED reply, or no reply within `[server] attempt_timeout_ms` (default 2000).
+- The last upstream in the list is not cut short by `attempt_timeout_ms`: it gets the full 10 seconds, and its reply is returned as it is, SERVFAIL included. A client that gives up and asks again in the meantime waits for that same query instead of sending a new one. With one upstream, nothing changes.
+- NOERROR (with or without records) and NXDOMAIN are answers, not failures.
+- A rule's `proxy` and `edns_client_ip` apply to every upstream in its list. Without them, each upstream uses its own. `attempt_timeout_ms` must be between 1 and 9999.
+- When every upstream fails, the client gets SERVFAIL.
+- The log line names the upstreams passed over and why: `-> google via us (after cloudflare: timeout) [ECS:...]`, and the query log shows `after cloudflare: timeout` next to the upstream. The reasons are `timeout`, `error`, `ServFail`, `Refused`, and `rate limited`. With `log_level = "debug"`, each failed attempt is logged with its full error.
+- Startup fails when a list is empty, names an unknown upstream, or names one twice.
+
 ### Rate Limits
 
-Public resolvers limit how often one IP may ask. AliDNS's free service, for example, throttles one source IP above 20 queries per second and lowers that limit when it is under load. Give an upstream a `max_qps` below the provider's limit, and a `fallback` that takes the queries over it:
+Public resolvers limit how often one IP may ask. AliDNS's free service, for example, throttles one source IP above 20 queries per second and lowers that limit when it is under load. Give an upstream a `max_qps` below the provider's limit, and list another upstream after it to take the queries over it:
 
 ```toml
 [upstreams.alidns]
 type = "doh"
 url = "https://223.5.5.5/dns-query"
 max_qps = 15
-fallback = "dnspod"
 
 [upstreams.dnspod]
 type = "doh"
 url = "https://1.12.12.12/dns-query"
 max_qps = 15
+
+[[rules]]
+domain_list = ["cn"]
+upstream = ["alidns", "dnspod"]
 ```
 
 - `max_qps` counts the queries Resolute actually sends, through each egress IP separately: `alidns` direct and `alidns` through a proxy each get `max_qps`. Cache answers do not count. Failed queries do. A DoH upstream that rejects POST (405, 415, or 501) is asked again by GET on the same count; any other error, such as 429, is not retried. A reused DoT connection that the server already closed is retried once on a new connection, also on the same count, so that retry can exceed `max_qps` by one query.
-- A query over the limit goes to `fallback` at once, with the fallback's own `proxy`, `edns_client_ip`, and `max_qps`, not the rule's. A full fallback passes it on to its own `fallback`.
-- When every upstream on the chain is full, the query is answered with SERVFAIL. The dashboard counts it as failed but not as a query to any upstream.
-- When the GeoIP check's chain (`upstream`, then its fallbacks) reaches the upstream, proxy, and ECS that already answered before one with rate limit left, that answer is kept and not asked again. When every limit before it is used up, the query is answered with SERVFAIL.
-- The fallback takes only queries over the limit. A query that fails or times out on its upstream is answered with SERVFAIL, not retried on the fallback.
-- Startup fails when a `fallback` names an unknown upstream, when an upstream has a `fallback` but no `max_qps`, or when the fallbacks form a loop.
-- The log line of an overflowed query shows `-> dnspod via direct (overflow from alidns)`, and the query log shows `overflow from alidns` next to the upstream.
+- An upstream over its limit is passed over at once, without a query (overflow), and the next upstream in the list is asked.
+- When every upstream in the list is over its limit, the query is answered with SERVFAIL. The dashboard counts it as failed but not as a query to any upstream. When an earlier upstream was asked and failed, the query counts as failed on the last one.
+- The `fallback` setting on an upstream was removed: list the upstreams in order instead. Startup fails when an upstream still sets `fallback`.
 
 ### Proxy Configuration
 
@@ -139,7 +159,7 @@ upstream = "alidns"
 domain_list = ["geolocation-!cn"]
 upstream = "cloudflare"
 
-# Default fallback
+# Anything else
 [default]
 upstream = "alidns"
 ```
@@ -160,7 +180,8 @@ upstream = "cloudflare"
 - Only queries that reach `[default]` are checked. A query that a rule matches is never checked.
 - The answer is kept when at least one address is in `country`. A CDN that mixes CN and HK addresses stays on the default upstream.
 - An answer without A/AAAA addresses is kept as is, for example NXDOMAIN, an empty answer, or a TXT reply.
-- `upstream` uses its own `proxy` and `edns_client_ip`, not the ones in `[default]`. Its answer is final, and a failure there is answered with SERVFAIL.
+- `upstream` uses its own `proxy` and `edns_client_ip`, not the ones in `[default]`. It can be a list, tried in order like any [upstream order](#upstream-order). Its answer is final. When every upstream in it fails, the query is answered with SERVFAIL rather than with the default upstream's answer, which may be a poisoned address.
+- When the list reaches the upstream, proxy, and ECS that already gave the answer, that answer is kept and not asked for again. For example, with `[default] upstream = ["alidns", "dnspod"]` and a check `upstream = ["cloudflare", "dnspod"]`, an answer from dnspod is kept when cloudflare fails.
 - A foreign domain costs two upstream round trips the first time. After that, the cache holds the second answer.
 - The log shows two lines for a checked query: the default answer, then `[default geoip:!CN] -> cloudflare ...` with the answer that was returned.
 
@@ -176,7 +197,7 @@ optimistic_max_age = 43200   # how long after expiry an entry may still answer (
 ```
 
 - A stale answer carries `optimistic_answer_ttl` on every record, so the client asks again soon and then gets the refreshed answer. It never carries the DNSSEC AD flag, because the records' signatures may have expired.
-- The background refresh is routed like any query: rules, the GeoIP check, rate limits, and fallback upstreams all apply. Only one refresh runs at a time for each name and type.
+- The background refresh is routed like any query: rules, the GeoIP check, rate limits, and upstream order all apply. Only one refresh runs at a time for each name and type.
 - When the refresh fails (timeout, SERVFAIL, rate limit), the expired entry stays and the next query tries again. An answer that is not cached because its TTL is 0 (for example NXDOMAIN with `negative_ttl = 0`) removes the expired entry. An entry more than `optimistic_max_age` past its expiry no longer answers, and the query waits for the upstream as usual.
 - NXDOMAIN and empty answers are served stale too. SERVFAIL is never cached, so it is never served stale.
 - The log shows `[STALE]` for a stale answer and `[REFRESH] ...` for the refresh. The query log marks stale answers, and the dashboard shows their rate. A refresh is not a query record.
