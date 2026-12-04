@@ -125,6 +125,7 @@ description = "Japan SOCKS5 proxy"
 
 # ============================================================================
 # Upstream DNS Servers
+# An upstream's name (after "upstreams.") must not contain ':' or ','.
 # ============================================================================
 
 # Cloudflare DNS (International) - via US proxy

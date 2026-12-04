@@ -678,6 +678,12 @@ impl Config {
             );
         }
 
+        // The query log stores passed-over upstreams as "name: reason, ..." and reads the
+        // first name back up to the ':', so a name holding either separator would be cut.
+        if let Some(name) = self.upstreams.keys().find(|name| name.contains([':', ','])) {
+            anyhow::bail!("Upstream name '{}' must not contain ':' or ','", name);
+        }
+
         // Check proxy references in upstreams
         for (name, upstream) in &self.upstreams {
             if let Some(proxy_name) = upstream.proxy()
@@ -1075,6 +1081,19 @@ upstream = "alidns"
             (check.country.as_str(), check.upstream.as_slice()),
             ("CN", ["cloudflare".to_string()].as_slice())
         );
+    }
+
+    #[test]
+    fn an_upstream_name_with_a_colon_or_comma_is_rejected() {
+        for name in ["dns:west", "dns,west"] {
+            let toml = format!(
+                "[server]\nlisten = \"127.0.0.1:53\"\n\n[geoip]\npath = \"/path/to/db.mmdb\"\n\n\
+                 [upstreams.\"{name}\"]\ntype = \"doh\"\nurl = \"https://1.1.1.1/dns-query\"\n\n\
+                 [default]\nupstream = \"{name}\"\n"
+            );
+            let err = Config::parse(&toml).unwrap_err().to_string();
+            assert!(err.contains(name), "{err}");
+        }
     }
 
     #[test]

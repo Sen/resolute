@@ -93,6 +93,8 @@ url = "https://223.5.5.5/dns-query"
 edns_client_ip = "local"  # needs [default] local_ip
 ```
 
+An upstream's name (the part after `upstreams.`) must not contain `:` or `,`.
+
 `edns_client_ip` is `"none"` (default), `"local"`, `"proxy"`, or a literal IP or CIDR. `"local"` sends `[default] local_ip`, your public (egress) IP. It is not auto-detected, and startup fails if `"local"` is used without it. `"proxy"` sends the proxy's `outbound_ip`.
 
 Write a direct upstream's address as an IP, as above. Resolute looks up a hostname in a DoH `url` or a DoT `server` through the system resolver. If the system resolver is Resolute itself, the lookup comes back to Resolute, which may route it to that same upstream and loop until it times out. A hostname is safe when the upstream goes through a proxy (SOCKS5 or HTTP for DoH, SOCKS5 for DoT), because the proxy looks it up.
