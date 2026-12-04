@@ -39,13 +39,72 @@ struct IdleConnection {
     since: Instant,
 }
 
+/// A SOCKS5 proxy a DoT connection goes through.
+struct Socks5Proxy {
+    /// `host:port`, safe to log
+    addr: String,
+    /// User and password, from the URL's user info
+    credentials: Option<(String, String)>,
+}
+
+impl Socks5Proxy {
+    /// Parse `socks5://[user:password@]host:port`. Errors never quote the URL, which may
+    /// hold a password.
+    fn parse(url: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL: {e}"))?;
+        let host = url.host_str().context("no host")?;
+        // 1080 when none is given, as reqwest does for a DoH upstream's SOCKS5 proxy
+        let port = url.port().unwrap_or(1080);
+        let credentials = match (url.username(), url.password()) {
+            ("", None) => None,
+            (_, None) => anyhow::bail!("a user without a password"),
+            (user, Some(password)) => {
+                let user = percent_decode(user)?;
+                let password = percent_decode(password)?;
+                // SOCKS5 password auth (RFC 1929) carries each in 1 to 255 bytes
+                if !(1..=255).contains(&user.len()) || !(1..=255).contains(&password.len()) {
+                    anyhow::bail!("the user and the password must each be 1 to 255 bytes");
+                }
+                Some((user, password))
+            }
+        };
+        Ok(Self {
+            addr: format!("{host}:{port}"),
+            credentials,
+        })
+    }
+}
+
+/// Decode the `%XX` escapes a URL's user info keeps them in. A `%` not followed by two hex
+/// digits stays as it is, as reqwest reads a DoH proxy's user info.
+fn percent_decode(text: &str) -> Result<String> {
+    let bytes = text.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                // Two hex digits make at most 0xFF
+                decoded.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).context("the user or the password is not UTF-8")
+}
+
 /// DNS over TLS client
 pub struct DotClient {
     name: String,
     server: String,
     hostname: String,
     tls_connector: TlsConnector,
-    socks5_proxy: Option<String>,
+    socks5_proxy: Option<Socks5Proxy>,
     timeout: Duration,
     idle: Mutex<Vec<IdleConnection>>,
 }
@@ -78,15 +137,18 @@ impl DotClient {
         // connect directly while the route says the query went through the proxy.
         let socks5_proxy = match proxy {
             Some(proxy_config) => {
-                let Some(addr) = proxy_config.url.strip_prefix("socks5://") else {
-                    // `name` is "upstream@proxy"; the URL may hold a password, so it stays out
+                // `name` is "upstream@proxy"; the URL may hold a password, so it stays out
+                if !proxy_config.url.starts_with("socks5://") {
                     anyhow::bail!(
                         "DoT upstream '{}' cannot use its proxy: DoT supports only socks5:// proxies",
                         name
                     );
-                };
-                debug!("DOT client '{}' using SOCKS5 proxy: {}", name, addr);
-                Some(addr.to_string())
+                }
+                let proxy = Socks5Proxy::parse(&proxy_config.url).with_context(|| {
+                    format!("DoT upstream '{}': invalid SOCKS5 proxy URL", name)
+                })?;
+                debug!("DOT client '{}' using SOCKS5 proxy: {}", name, proxy.addr);
+                Some(proxy)
             }
             None => None,
         };
@@ -104,20 +166,25 @@ impl DotClient {
 
     /// Connect to the DOT server (directly or through SOCKS5 proxy)
     async fn connect(&self) -> Result<Box<dyn AsyncReadWrite + Unpin + Send>> {
-        if let Some(ref proxy_addr) = self.socks5_proxy {
+        if let Some(proxy) = &self.socks5_proxy {
             // Connect through SOCKS5 proxy
             trace!(
                 "Connecting to DOT server {} via SOCKS5 proxy {}",
-                self.server, proxy_addr
+                self.server, proxy.addr
             );
-            let stream = Socks5Stream::connect(proxy_addr.as_str(), self.server.as_str())
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to connect to DOT server {} via SOCKS5 proxy {}",
-                        self.server, proxy_addr
-                    )
-                })?;
+            let (proxy_addr, server) = (proxy.addr.as_str(), self.server.as_str());
+            let stream = match &proxy.credentials {
+                Some((user, password)) => {
+                    Socks5Stream::connect_with_password(proxy_addr, server, user, password).await
+                }
+                None => Socks5Stream::connect(proxy_addr, server).await,
+            }
+            .with_context(|| {
+                format!(
+                    "Failed to connect to DOT server {} via SOCKS5 proxy {}",
+                    self.server, proxy.addr
+                )
+            })?;
             stream
                 .set_nodelay(true)
                 .context("Failed to set TCP_NODELAY")?;
@@ -327,6 +394,40 @@ mod tests {
         assert!(error.to_string().contains("quad9@p1"), "{error}");
         assert!(client("https://127.0.0.1:8080").is_err());
         assert!(client("socks5://127.0.0.1:1080").is_ok());
+    }
+
+    #[test]
+    fn a_socks5_url_is_split_into_its_address_and_decoded_credentials() {
+        let proxy = Socks5Proxy::parse("socks5://alice:p%40ss%3Aw@127.0.0.1:1080").unwrap();
+        assert_eq!(proxy.addr, "127.0.0.1:1080");
+        assert_eq!(
+            proxy.credentials,
+            Some(("alice".to_string(), "p@ss:w".to_string()))
+        );
+
+        let proxy = Socks5Proxy::parse("socks5://[::1]:1080").unwrap();
+        assert_eq!(
+            (proxy.addr.as_str(), proxy.credentials),
+            ("[::1]:1080", None)
+        );
+
+        let proxy = Socks5Proxy::parse("socks5://bob:50%off%+f@127.0.0.1:1080").unwrap();
+        assert_eq!(proxy.credentials.unwrap().1, "50%off%+f");
+
+        let proxy = Socks5Proxy::parse("socks5://127.0.0.1").unwrap();
+        assert_eq!(proxy.addr, "127.0.0.1:1080");
+
+        let error = Socks5Proxy::parse("socks5://alice:secret@127.0.0.1:99999")
+            .err()
+            .unwrap();
+        assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+        for url in [
+            "socks5://alice@127.0.0.1:1080",
+            "socks5://:pw@127.0.0.1:1080",
+            "socks5://u:%FF@127.0.0.1:1080",
+        ] {
+            assert!(Socks5Proxy::parse(url).is_err(), "{url}");
+        }
     }
 
     #[test]

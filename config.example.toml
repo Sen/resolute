@@ -104,6 +104,8 @@ update_interval_hours = 24
 # Proxy Servers
 # Define proxy servers for forwarding DNS requests.
 # Supported protocols: http://, https://, socks5://
+# Credentials go in the URL, such as socks5://user:password@127.0.0.1:1080
+# (percent-encode @ : / ? # [ ] % in them, such as %40 for '@').
 # A DoT upstream can only use a socks5:// proxy; Resolute refuses to start if a rule,
 # [default] or geoip_check would send a DoT upstream through any other.
 # ============================================================================
