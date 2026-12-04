@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, OpCode};
 use hickory_proto::serialize::binary::BinDecodable;
 use reqwest::{Client, Response, StatusCode};
 use std::time::Duration;
@@ -118,9 +118,11 @@ impl UpstreamClient for DohClient {
 
         // POST first (more reliable for larger queries). GET only when the server rejects
         // the method: retrying a timeout or a 429 would send the query twice on one
-        // rate-limit token, to a server that may already be throttling us.
+        // rate-limit token, to a server that may already be throttling us. Never for a
+        // non-standard query such as an UPDATE: a GET may be cached, replayed, or logged
+        // with the whole message, signature included, in its URL.
         let response = self.send_post(&message).await?;
-        if POST_REJECTED.contains(&response.status()) {
+        if message.op_code() == OpCode::Query && POST_REJECTED.contains(&response.status()) {
             debug!(
                 "[{}] DOH server rejected POST with {}, trying GET",
                 self.name,
@@ -139,7 +141,7 @@ impl UpstreamClient for DohClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, OpCode, Query};
+    use hickory_proto::op::{MessageType, Query};
     use hickory_proto::rr::{Name, RecordType};
     use std::sync::{Arc, Mutex};
 
@@ -192,6 +194,19 @@ mod tests {
             .unwrap();
         assert_eq!(response.id(), 1234);
         assert_eq!(*seen.lock().unwrap(), ["POST", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn test_an_update_whose_post_is_rejected_is_not_sent_by_get() {
+        let (url, seen) = fake_server(StatusCode::METHOD_NOT_ALLOWED).await;
+        let client = DohClient::new("fake".to_string(), url).unwrap();
+        let mut update = create_test_query("example.com.");
+        update.set_op_code(OpCode::Update);
+
+        let err = client.query(update).await.unwrap_err();
+
+        assert!(err.to_string().contains("405"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), ["POST"]);
     }
 
     #[tokio::test]

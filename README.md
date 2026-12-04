@@ -138,7 +138,7 @@ domain_list = ["cn"]
 upstream = ["alidns", "dnspod"]
 ```
 
-- `max_qps` counts the queries Resolute actually sends, through each egress IP separately: `alidns` direct and `alidns` through a proxy each get `max_qps`. Cache answers do not count. Failed queries do. A DoH upstream that rejects POST (405, 415, or 501) is asked again by GET on the same count; any other error, such as 429, is not retried. A reused DoT connection that the server already closed is retried once on a new connection, also on the same count, so that retry can exceed `max_qps` by one query.
+- `max_qps` counts the queries Resolute actually sends, through each egress IP separately: `alidns` direct and `alidns` through a proxy each get `max_qps`. Cache answers do not count. Failed queries do. A DoH upstream that rejects POST (405, 415, or 501) is asked again by GET on the same count, except for a non-standard query such as an UPDATE; any other error, such as 429, is not retried. A reused DoT connection that the server already closed is retried once on a new connection, also on the same count, so that retry can exceed `max_qps` by one query.
 - An upstream over its limit is passed over at once, without a query (overflow), and the next upstream in the list is asked.
 - When every upstream in the list is over its limit, the query is answered with SERVFAIL. The dashboard counts it as failed but not as a query to any upstream. When an earlier upstream was asked and failed, the query counts as failed on the last one.
 - The `fallback` setting on an upstream was removed: list the upstreams in order instead. Startup fails when an upstream still sets `fallback`.
