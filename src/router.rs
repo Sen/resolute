@@ -1,7 +1,7 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Header, Message, MessageType, Query, ResponseCode};
+use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hickory_proto::serialize::binary::BinDecodable;
 use std::collections::HashMap;
@@ -688,13 +688,22 @@ impl Router {
     /// bytes go out as the client sent them and the reply comes back as received but for
     /// its ID, so a TSIG or SIG(0) signature on either stays valid: no ECS, no cache, no
     /// GeoIP check. It is logged with its opcode, such as `Update`, in place of a type.
-    /// A message with no zone to route by, such as a DSO one, gets NOTIMP.
+    /// A message with no zone to route by gets FORMERR when it is an UPDATE, which must have
+    /// one (RFC 2136 3.1.1), and NOTIMP otherwise, such as a DSO one.
     pub async fn relay(&self, request: &Message, wire: &[u8], client: IpAddr) -> Result<Vec<u8>> {
         let started = Instant::now();
         let time_ms = now_ms();
         let Some(zone) = request.queries().first() else {
-            debug!("{:?} message without a zone => NotImp", request.op_code());
-            return Ok(error_response(request, ResponseCode::NotImp).to_vec()?);
+            let rcode = match request.op_code() {
+                OpCode::Update => ResponseCode::FormErr,
+                _ => ResponseCode::NotImp,
+            };
+            debug!(
+                "{:?} message without a zone => {:?}",
+                request.op_code(),
+                rcode
+            );
+            return Ok(error_response(request, rcode).to_vec()?);
         };
         let zone_name = zone.name().to_string();
         let kind = request.op_code();
@@ -1326,7 +1335,7 @@ mod tests {
     use super::*;
     use crate::edns::extract_edns_client_subnet;
     use async_trait::async_trait;
-    use hickory_proto::op::{Edns, OpCode, Query};
+    use hickory_proto::op::{Edns, Query};
     use hickory_proto::rr::Name;
     use hickory_proto::rr::RecordType;
     use hickory_proto::rr::rdata::opt::EdnsOption;
@@ -2327,7 +2336,7 @@ url = "https://c.invalid/dns-query"
     }
 
     #[tokio::test]
-    async fn test_a_message_with_no_zone_gets_notimp_and_goes_nowhere() {
+    async fn test_a_message_with_no_zone_gets_notimp_or_formerr_and_goes_nowhere() {
         let config = order_config(["", "", ""], RULE_A_B);
         let (router, log, _records) = scripted_router(&config, &[]);
         let mut dso = Message::new();
@@ -2339,6 +2348,10 @@ url = "https://c.invalid/dns-query"
             (reply.id(), reply.response_code()),
             (9, ResponseCode::NotImp)
         );
+        let mut update = Message::new();
+        update.set_op_code(OpCode::Update);
+        let reply = Message::from_vec(&relay(&router, &update).await.unwrap()).unwrap();
+        assert_eq!(reply.response_code(), ResponseCode::FormErr);
         assert!(calls(&log).is_empty());
     }
 

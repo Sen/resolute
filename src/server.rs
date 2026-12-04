@@ -1,7 +1,8 @@
 //! UDP/TCP DNS server implementation.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::OPT;
 use hickory_proto::serialize::binary::BinDecodable;
 use socket2::{Domain, Socket, Type};
@@ -327,11 +328,13 @@ async fn answer<R: Into<Reply>>(
     let request = match Message::from_bytes(data) {
         Ok(request) => request,
         Err(e) => {
-            warn!("Failed to parse DNS message: {}", e);
             let header = Header::from_bytes(data).ok()?;
             if header.message_type() == MessageType::Response {
+                debug!("Dropping a DNS response that fails to parse: {}", e);
                 return None;
             }
+            // Per packet, and any host can send one
+            debug!("Failed to parse DNS message: {}", e);
             return encode(&Message::error_msg(
                 header.id(),
                 header.op_code(),
@@ -358,21 +361,7 @@ async fn answer<R: Into<Reply>>(
     let response = match reply {
         Reply::Message(response) => response,
         Reply::Wire(bytes) if bytes.len() <= limit => return Some(bytes),
-        // Too large for the client: cut to its header, with the upstream's rcode, so the
-        // client asks again over TCP. Never re-encoded, which could change the bytes a
-        // TSIG or SIG(0) signature covers and still fit.
-        Reply::Wire(bytes) => {
-            debug!(
-                "Cutting a {}-byte relayed reply to the client's {}-byte limit",
-                bytes.len(),
-                limit
-            );
-            let rcode = Header::from_bytes(&bytes)
-                .map_or(ResponseCode::ServFail, |header| header.response_code());
-            let mut cut = error_response(&request, rcode);
-            cut.set_truncated(true);
-            return encode(&cut);
-        }
+        Reply::Wire(bytes) => return oversized_relayed_reply(&request, bytes, transport),
     };
     let bytes = encode(&response)?;
     if bytes.len() <= limit {
@@ -390,6 +379,50 @@ async fn answer<R: Into<Reply>>(
         *edns.options_mut() = OPT::new(Vec::new());
     }
     encode(&truncated)
+}
+
+/// The most a signed relayed reply may be to go out whole over UDP: under the largest
+/// datagram every platform sends by default (about 9 KiB on macOS).
+const MAX_WHOLE_UDP_REPLY: usize = 8192;
+
+/// A relayed reply over the client's limit. It is never re-encoded, which could change the
+/// bytes a TSIG or SIG(0) signature covers and still fit.
+fn oversized_relayed_reply(
+    request: &Message,
+    bytes: Vec<u8>,
+    transport: Transport,
+) -> Option<Vec<u8>> {
+    debug!(
+        "Relayed reply of {} bytes is over the client's limit",
+        bytes.len()
+    );
+    // Over 65535 bytes, the TCP length prefix cannot carry it
+    if let Transport::Tcp = transport {
+        return encode(&error_response(request, ResponseCode::ServFail));
+    }
+    // A client checks a signed reply's signature first, and a cut reply has none, so the
+    // whole reply goes out, past the limit, which a client with a larger receive buffer
+    // (BIND's nsupdate has one) still takes.
+    let signed =
+        request.additionals().last().is_some_and(|record| {
+            matches!(record.record_type(), RecordType::TSIG | RecordType::SIG)
+        }) || !request.signature().is_empty();
+    if signed && bytes.len() <= MAX_WHOLE_UDP_REPLY {
+        return Some(bytes);
+    }
+    // Otherwise cut to its header and full rcode, without TC: asking again over TCP would
+    // send the message upstream a second time, where it may already have been applied.
+    let rcode = match Message::from_vec(&bytes) {
+        Ok(reply) => reply.response_code(),
+        Err(_) => Header::from_bytes(&bytes)
+            .map_or(ResponseCode::ServFail, |header| header.response_code()),
+    };
+    let mut cut = error_response(request, rcode);
+    // An EDNS request gets an OPT back, which also carries the rcode's high bits
+    if request.extensions().is_some() || rcode.high() != 0 {
+        cut.set_edns(Edns::new());
+    }
+    encode(&cut)
 }
 
 fn encode(message: &Message) -> Option<Vec<u8>> {
@@ -637,7 +670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_relayed_reply_too_large_is_cut_to_its_header_parsed_or_not() {
+    async fn test_relayed_reply_too_large_is_cut_to_its_header_without_tc_parsed_or_not() {
         let request = Message::from_vec(&request_bytes()).unwrap();
         let mut unparsable = vec![0x03, 0x09, 0x84, 0x05, 0, 0, 0, 1, 0, 0, 0, 0];
         unparsable.resize(600, 0xff);
@@ -663,10 +696,82 @@ mod tests {
             let reply = Message::from_vec(&bytes).unwrap();
             assert_eq!(
                 (reply.id(), reply.response_code(), reply.truncated()),
-                (777, ResponseCode::Refused, true)
+                (777, ResponseCode::Refused, false)
             );
             assert!(reply.answers().is_empty());
         }
+        // An EDNS request's cut reply has an OPT
+        let bytes = relayed_answer(
+            &request_with_edns(Some(512)),
+            Transport::Udp,
+            oversized_wire(0),
+        )
+        .await;
+        assert!(Message::from_vec(&bytes).unwrap().extensions().is_some());
+    }
+
+    /// 600 bytes that parse only as far as the header, with QR set and rcode `rcode`
+    fn oversized_wire(rcode: u8) -> Vec<u8> {
+        let mut relayed = vec![0x03, 0x09, 0x84, rcode, 0, 0, 0, 1, 0, 0, 0, 0];
+        relayed.resize(600, 0xff);
+        relayed
+    }
+
+    async fn relayed_answer(request: &[u8], transport: Transport, wire: Vec<u8>) -> Vec<u8> {
+        answer(request, transport, async |_: &Message| {
+            Ok(Reply::Wire(wire))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_oversized_relayed_reply_to_a_signed_request_goes_whole_up_to_8_kib() {
+        let mut request = Message::from_vec(&request_bytes()).unwrap();
+        request.add_additional(Record::from_rdata(
+            Name::from_str("key.").unwrap(),
+            0,
+            RData::Unknown {
+                code: RecordType::TSIG,
+                rdata: hickory_proto::rr::rdata::NULL::with(vec![0; 8]),
+            },
+        ));
+        let request = request.to_vec().unwrap();
+        let wire = oversized_wire(0);
+        let bytes = relayed_answer(&request, Transport::Udp, wire.clone()).await;
+        assert_eq!(bytes, wire);
+        // Past what a platform may send in one datagram, it is cut
+        let mut wire = oversized_wire(0);
+        wire.resize(MAX_WHOLE_UDP_REPLY + 1, 0xff);
+        let bytes = relayed_answer(&request, Transport::Udp, wire).await;
+        assert_eq!(Message::from_vec(&bytes).unwrap().answers().len(), 0);
+        assert!(bytes.len() < 512);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_relayed_reply_over_tcp_is_servfail_without_tc() {
+        let mut wire = oversized_wire(0);
+        wire.resize(70_000, 0xff);
+        let bytes = relayed_answer(&request_bytes(), Transport::Tcp, wire).await;
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(
+            (reply.response_code(), reply.truncated()),
+            (ResponseCode::ServFail, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cut_relayed_reply_keeps_an_extended_rcode() {
+        let request = Message::from_vec(&request_bytes()).unwrap();
+        let mut reply = large_response(&request);
+        reply.set_edns(hickory_proto::op::Edns::new());
+        reply.set_response_code(ResponseCode::BADCOOKIE);
+        let bytes = relayed_answer(&request_bytes(), Transport::Udp, reply.to_vec().unwrap()).await;
+        let cut = Message::from_vec(&bytes).unwrap();
+        assert_eq!(
+            (cut.response_code(), cut.truncated()),
+            (ResponseCode::BADCOOKIE, false)
+        );
     }
 
     #[tokio::test]
