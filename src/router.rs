@@ -629,7 +629,16 @@ impl Router {
                 response,
                 answers,
             } => {
-                let reply = reply_to(response, request);
+                // A non-standard query's reply goes back as the upstream sent it but for
+                // its ID: it may leave its zone section empty (RFC 2136 3.8), and a TSIG
+                // or SIG(0) signature covers the rest (TSIG keeps the original ID).
+                let reply = if request.op_code() == OpCode::Query {
+                    reply_to(response, request)
+                } else {
+                    let mut response = response;
+                    response.set_id(request.id());
+                    response
+                };
                 if coalesced {
                     log_coalesced(&result_text(&reply, &answers));
                 }
@@ -1924,6 +1933,8 @@ upstream = "check"
         Fail,
         /// Reply with this response code and no records
         Reply(ResponseCode),
+        /// Reply NOERROR with ID 0 and an empty question (zone) section, as to an UPDATE
+        ReplyWithoutZone,
         /// Never reply
         Hang,
         /// Answer after this many milliseconds
@@ -1948,6 +1959,11 @@ upstream = "check"
                 Script::Hang => std::future::pending().await,
                 Script::Reply(rcode) => {
                     response.set_response_code(rcode);
+                    return Ok(response);
+                }
+                Script::ReplyWithoutZone => {
+                    response.take_queries();
+                    response.set_id(0);
                     return Ok(response);
                 }
                 Script::AnswerAfter(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
@@ -2187,6 +2203,18 @@ url = "https://c.invalid/dns-query"
             ]
         );
         assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+    }
+
+    #[tokio::test]
+    async fn test_an_updates_reply_goes_back_as_the_upstream_sent_it() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, _log, _records) = scripted_router(&config, &[("a", Script::ReplyWithoutZone)]);
+        let mut update = request(7, "x.rule.test.");
+        update.set_op_code(OpCode::Update);
+
+        let reply = router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
+
+        assert_eq!((reply.id(), reply.queries().len()), (7, 0));
     }
 
     #[tokio::test]

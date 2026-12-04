@@ -281,10 +281,17 @@ fn length_prefixed(message: &Message) -> Result<Vec<u8>> {
 async fn ask(stream: &mut TlsConnection, framed: &[u8], query: &Message) -> Result<Message> {
     let reply = Message::from_bytes(&exchange(stream, framed).await?)
         .context("Failed to parse DOT response")?;
-    if reply.id() != query.id() || !same_questions(reply.queries(), query.queries()) {
+    if reply.id() != query.id() || !answers_questions(&reply, query) {
         anyhow::bail!("DOT response does not answer the query sent");
     }
     Ok(reply)
+}
+
+/// Whether `reply` asks what `query` asked. Not checked for a non-standard query, such as
+/// an UPDATE: it goes on a new connection, where no reply to another query can wait, and
+/// its reply may leave the zone section empty (RFC 2136 3.8) or, as a NOTIMP, the opcode.
+fn answers_questions(reply: &Message, query: &Message) -> bool {
+    query.op_code() != OpCode::Query || same_questions(reply.queries(), query.queries())
 }
 
 /// Whether two question sections ask the same, ignoring name case and the root label.
@@ -343,7 +350,7 @@ impl UpstreamClient for DotClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::MessageType;
+    use hickory_proto::op::{MessageType, ResponseCode};
     use hickory_proto::rr::{Name, RecordType};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -454,7 +461,8 @@ mod tests {
     }
 
     /// A local DoT server for `dot.test` that answers every query with an empty reply,
-    /// then does `after_reply`. Returns its address and a count of accepted connections.
+    /// then does `after_reply`. It answers an UPDATE as a resolver without UPDATE support
+    /// may: NOTIMP, opcode QUERY, and an empty question section. Returns its address and a count of accepted connections.
     async fn local_dot_server(after_reply: AfterReply) -> (String, Arc<AtomicUsize>) {
         let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/dot.crt")).unwrap();
         let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/dot.key")).unwrap();
@@ -483,6 +491,11 @@ mod tests {
                         tls.read_exact(&mut query).await.unwrap();
                         let mut reply = Message::from_vec(&query).unwrap();
                         reply.set_message_type(MessageType::Response);
+                        if reply.op_code() == OpCode::Update {
+                            reply.take_queries();
+                            reply.set_op_code(OpCode::Query);
+                            reply.set_response_code(ResponseCode::NotImp);
+                        }
                         let mut reply = reply.to_vec().unwrap();
                         reply.splice(0..0, (reply.len() as u16).to_be_bytes());
                         tls.write_all(&reply).await.unwrap();
@@ -585,7 +598,7 @@ mod tests {
         update.set_op_code(OpCode::Update);
         let reply = client.query(update).await.unwrap();
 
-        assert_eq!(reply.op_code(), OpCode::Update);
+        assert_eq!(reply.response_code(), ResponseCode::NotImp);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
