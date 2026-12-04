@@ -832,9 +832,24 @@ impl Router {
             // The check's order may lead to where this answer came from; then it stands.
             && let Some((routes, reaches)) = check.order.before(taken)
         {
+            let check_started = Instant::now();
             let checked = self.ask(routes, !reaches, request, &log_miss).await;
             let matched = Some(format!("geoip:!{}", check.country));
             let checked_record = describe_route(&checked, None, matched);
+            // The time covers the whole check; the reason is the last upstream's.
+            let keep_answer = |reason: String| {
+                debug!(
+                    "{}{} {:?} -> GeoIP check got no answer in {} ms, keeping the answer from {} (last tried {} via {}: {})",
+                    origin.tag(),
+                    shown_name,
+                    query_type,
+                    elapsed_ms(check_started),
+                    taken.upstream_name,
+                    checked.route.upstream_name,
+                    checked.route.proxy_name.as_deref().unwrap_or("direct"),
+                    reason
+                );
+            };
             let log_first = || {
                 log_answer(
                     origin,
@@ -855,7 +870,13 @@ impl Router {
                     }
                 }
                 // Every upstream before the one that gave the answer missed: it stands.
-                Outcome::RateLimited | Outcome::Failed(_) if reaches => {}
+                // Logged at debug like any miss, since the answer's route does not show it.
+                Outcome::RateLimited if reaches => {
+                    keep_answer("over its rate limit".to_string());
+                }
+                Outcome::Failed(e) if reaches => {
+                    keep_answer(format!("{e:#}"));
+                }
                 Outcome::RateLimited => {
                     log_first();
                     return rate_limited(checked_record);
