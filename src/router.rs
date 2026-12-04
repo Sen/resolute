@@ -851,18 +851,16 @@ impl Router {
             let checked = self.ask(routes, !reaches, true, request, &log_miss).await;
             let matched = Some(format!("geoip:!{}", check.country));
             let checked_record = describe_route(&checked, None, matched);
-            // The time covers the whole check; the reason is the last upstream's.
-            let keep_answer = |reason: String| {
+            // The time covers the whole check.
+            let keep_answer = |why: String| {
                 debug!(
-                    "{}{} {:?} -> GeoIP check got no answer in {} ms, keeping the answer from {} (last tried {} via {}: {})",
+                    "{}{} {:?} -> GeoIP check got no answer in {} ms, keeping the answer from {} ({})",
                     origin.tag(),
                     shown_name,
                     query_type,
                     elapsed_ms(check_started),
                     taken.upstream_name,
-                    checked.route.upstream_name,
-                    checked.route.proxy_name.as_deref().unwrap_or("direct"),
-                    reason
+                    why
                 );
             };
             let log_first = || {
@@ -887,10 +885,14 @@ impl Router {
                 // Every upstream before the one that gave the answer missed: it stands.
                 // Logged at debug like any miss, since the answer's route does not show it.
                 Outcome::RateLimited if reaches => {
-                    keep_answer("over its rate limit".to_string());
+                    keep_answer("every upstream it would ask is over its rate limit".to_string());
                 }
                 Outcome::Failed(e) if reaches => {
-                    keep_answer(format!("{e:#}"));
+                    keep_answer(format!(
+                        "last upstream {} via {}: {e:#}",
+                        checked.route.upstream_name,
+                        checked.route.proxy_name.as_deref().unwrap_or("direct")
+                    ));
                 }
                 Outcome::RateLimited => {
                     log_first();
