@@ -41,8 +41,12 @@ pub fn connect(
     proxy: Option<&ProxyConfig>,
 ) -> Result<Arc<dyn UpstreamClient>> {
     Ok(match upstream {
-        UpstreamConfig::Doh { url, .. } => Arc::new(DohClient::with_proxy(name, url.clone(), proxy)?),
-        UpstreamConfig::Dot { server, hostname, .. } => Arc::new(DotClient::with_proxy(
+        UpstreamConfig::Doh { url, .. } => {
+            Arc::new(DohClient::with_proxy(name, url.clone(), proxy)?)
+        }
+        UpstreamConfig::Dot {
+            server, hostname, ..
+        } => Arc::new(DotClient::with_proxy(
             name,
             server.clone(),
             hostname.clone(),
