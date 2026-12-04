@@ -160,6 +160,11 @@ run_once() {
   latency="$(dnsperf_field 'Average Latency' "$dir/dnsperf.txt")"
   runtime="$(dnsperf_field 'Run time' "$dir/dnsperf.txt")"
   [[ -n "$completed" && "$completed" -gt 0 ]] || die "$scenario run $round completed no queries; see $dir/dnsperf.txt"
+  # The fake upstream answers every query NOERROR, so any other code (a SERVFAIL from a
+  # failed upstream) means the run did not measure the work it claims to.
+  local noerror
+  noerror="$(awk '/Response codes:/ { for (i = 1; i < NF; i++) if ($i == "NOERROR") { print $(i + 1); exit } }' "$dir/dnsperf.txt")"
+  [[ "${noerror:-0}" -eq "$completed" ]] || die "$scenario run $round: only ${noerror:-0} of $completed responses were NOERROR; see $dir/dnsperf.txt"
   awk -v s="$scenario" -v r="$round" -v q="$qps" -v l="$latency" -v c="$completed" -v lo="$lost" \
       -v cpu="$(awk -v a="$cpu_before" -v b="$cpu_after" 'BEGIN { print b - a }')" -v t="$runtime" -v m="$rss" \
     'BEGIN { printf "%s\t%s\t%.0f\t%.3f\t%d\t%d\t%.2f\t%.0f\t%s\n", s, r, q, l * 1000, c, lo, cpu * 1e6 / c, cpu * 100 / t, m }' \
