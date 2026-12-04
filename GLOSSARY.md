@@ -39,6 +39,10 @@ _Avoid_: statistics, stats page
 Asking a second upstream when a query that matched no rule gets A/AAAA answers from the default upstream and none of them is in the expected country. The second answer is the one returned.
 _Avoid_: fallback (that word belongs to the rate limit), GeoIP routing
 
+**GeoIP update**:
+Downloading the GeoIP database again once the cached copy reaches its update interval, at startup or while running, and switching to it without a restart. A download that fails or is not a valid database changes nothing.
+_Avoid_: GeoIP refresh (refresh belongs to the cache), reload
+
 **Rate limit**:
 The most queries per second Resolute sends to one upstream through one egress IP. Only queries actually sent count; cache answers do not.
 _Avoid_: quota, QPS cap

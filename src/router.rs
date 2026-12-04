@@ -16,7 +16,7 @@ use crate::cache::{CacheHit, CacheKey, DnsCache, RefreshGuard, reply_to};
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
 use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
-use crate::geoip::GeoIpLookup;
+use crate::geoip::{GeoIpDatabase, GeoIpLookup};
 use crate::query_log::{QueryLog, QueryRecord, RouteRecord, now_ms};
 use crate::rate_limit::RateLimiter;
 use crate::server::error_response;
@@ -424,7 +424,7 @@ impl Router {
     /// Build the router from configuration: connects upstreams and loads domain lists.
     pub async fn from_config(
         config: Config,
-        geoip: GeoIpLookup,
+        geoip: Arc<GeoIpLookup>,
         query_log: Option<QueryLog>,
     ) -> Result<Self> {
         let domain_lists = load_domain_lists(&config).await;
@@ -443,7 +443,7 @@ impl Router {
 
         Ok(Self {
             routes,
-            geoip: Arc::new(geoip),
+            geoip,
             cache,
             query_log,
             in_flight: InFlight::default(),
@@ -740,10 +740,10 @@ impl Router {
             .as_ref()
             .filter(|_| match_info.is_none());
         let described = self.answers_are_read();
-        let located = if described || check.is_some() {
-            self.answer_countries(&response)
-        } else {
-            Vec::new()
+        let geoip = (described || check.is_some()).then(|| self.geoip.current());
+        let located = match &geoip {
+            Some(geoip) => answer_countries(geoip, &response),
+            None => Vec::new(),
         };
         let mut answers = if described {
             describe_answers(&located)
@@ -773,8 +773,8 @@ impl Router {
                 Ok(response) => response,
                 Err(e) => return Forwarded::Failed(route_record, e),
             };
-            if described {
-                answers = describe_answers(&self.answer_countries(&response));
+            if described && let Some(geoip) = &geoip {
+                answers = describe_answers(&answer_countries(geoip, &response));
             }
         }
 
@@ -804,14 +804,14 @@ impl Router {
     fn answers_are_read(&self) -> bool {
         tracing::enabled!(Level::INFO) || self.query_log.is_some()
     }
+}
 
-    /// The response's A/AAAA addresses, each with its country when GeoIP knows it.
-    fn answer_countries(&self, response: &Message) -> Vec<Located<'_>> {
-        extract_response_ips(response)
-            .into_iter()
-            .map(|ip| (ip, self.geoip.lookup_country(ip)))
-            .collect()
-    }
+/// The response's A/AAAA addresses, each with its country when GeoIP knows it.
+fn answer_countries<'a>(geoip: &'a GeoIpDatabase, response: &Message) -> Vec<Located<'a>> {
+    extract_response_ips(response)
+        .into_iter()
+        .map(|ip| (ip, geoip.lookup_country(ip)))
+        .collect()
 }
 
 /// An answer's address and its country code, when GeoIP knows it.

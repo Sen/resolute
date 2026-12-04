@@ -28,6 +28,7 @@ GEOCHECK=1 $V launch # add [default.geoip_check]: default answers with no CN add
 STALL=1 $V launch    # add a last rule sending stalled.test to a DoT upstream that never replies
 RATELIMIT=1 $V launch # cloudflare: max_qps = 2, fallback google; google: max_qps = 2 (see features/upstreams.md)
 NOCACHE=1 $V launch  # [cache] enabled = false (see features/cache.md, request coalescing)
+GEOIP_UPDATE=25 $V launch  # GeoIP from a local HTTP server; the cached empty database is updated 25s after launch (see features/geoip-update.md)
 ```
 
 What it does:

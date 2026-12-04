@@ -14,7 +14,10 @@
 #                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2;
 #                              OPTIMISTIC=1 turns on the optimistic cache with short times: every entry is fresh
 #                              for 5s (max_ttl = negative_ttl = 5), stale answers carry TTL 7, max age 10s;
-#                              NOCACHE=1 sets [cache] enabled = false)
+#                              NOCACHE=1 sets [cache] enabled = false;
+#                              GEOIP_UPDATE=SECS downloads GeoIP from a local HTTP server instead: the cache
+#                              starts with an empty database that is due for its hourly update in SECS seconds,
+#                              and the server offers the real one (GEOIP_BROKEN=1 offers a non-database file))
 #   verify.sh doctor          read-only health check of the current run
 #   verify.sh q NAME ARGS...  run `dig @127.0.0.1 -p PORT ARGS...`, save transcript + new log lines as evidence
 #   verify.sh web PATH [CURL ARGS...]  GET http://127.0.0.1:WEB_PORT/PATH, save headers + body as evidence
@@ -56,6 +59,33 @@ run_dir() {
   (cd "$dir" && pwd -P)
 }
 
+# A MaxMind database with no networks (so every address logs as `??`), last written
+# 3600 - $2 seconds ago: an hourly update falls due $2 seconds from now.
+write_empty_mmdb() {
+  python3 - "$1" "$2" <<'PY'
+import os, sys, time
+
+def string(s):
+    return bytes([0x40 | len(s)]) + s.encode()
+
+def uint16(key, v):
+    return string(key) + bytes([0xA2]) + v.to_bytes(2, "big")
+
+db = bytes([0, 0, 1, 0, 0, 1]) + bytes(16) + b"\xab\xcd\xefMaxMind.com" + bytes([0xE9])
+db += string("node_count") + bytes([0xC4, 0, 0, 0, 1])
+db += uint16("record_size", 24) + uint16("ip_version", 4)
+db += string("database_type") + string("Test")
+db += string("languages") + bytes([0x00, 0x04])
+db += uint16("binary_format_major_version", 2) + uint16("binary_format_minor_version", 0)
+db += string("build_epoch") + bytes([0x08, 0x02]) + bytes(8)
+db += string("description") + bytes([0xE1]) + string("en") + string("Test")
+with open(sys.argv[1], "wb") as f:
+    f.write(db)
+written = time.time() - (3600 - int(sys.argv[2]))
+os.utime(sys.argv[1], (written, written))
+PY
+}
+
 pid_alive() { [[ -f "$1/pid" ]] && kill -0 "$(cat "$1/pid")" 2>/dev/null; }
 
 cmd_launch() {
@@ -78,6 +108,12 @@ cmd_launch() {
   local local_ip_line=""
   [[ -n "${LOCAL_IP:-}" ]] && local_ip_line="local_ip = \"$LOCAL_IP\""
   while port_busy "$port"; do port=$((port + 1)); done
+  local geoip_port=""
+  if [[ -n "${GEOIP_UPDATE:-}" ]]; then
+    [[ "$GEOIP_UPDATE" =~ ^[0-9]+$ && "$GEOIP_UPDATE" -le 3600 ]] || die "GEOIP_UPDATE must be 0..3600 seconds"
+    geoip_port=$((port + 2000))
+    while port_busy "$geoip_port"; do geoip_port=$((geoip_port + 1)); done
+  fi
   local web_port="" web_section=""
   if [[ "${WEB:-0}" == 1 ]]; then
     web_port=18053
@@ -102,6 +138,25 @@ password = \"${WEB_PASS:-}\""
     fi
   fi
 
+  local geoip_section="path = \"$mmdb\""
+  if [[ -n "$geoip_port" ]]; then
+    mkdir -p "$dir/geoip-served" "$dir/geoip-cache"
+    if [[ "${GEOIP_BROKEN:-0}" == 1 ]]; then
+      echo "<html>not a database</html>" > "$dir/geoip-served/Country.mmdb"
+    else
+      cp "$mmdb" "$dir/geoip-served/Country.mmdb"
+    fi
+    write_empty_mmdb "$dir/geoip-cache/Country.mmdb" "$GEOIP_UPDATE"
+    cp "$dir/geoip-cache/Country.mmdb" "$dir/geoip-cache-initial.mmdb"
+    # The run dir in --directory marks the process as this run's for stop.
+    python3 -m http.server --bind 127.0.0.1 --directory "$dir/geoip-served" "$geoip_port" \
+      > "$dir/evidence/geoip-http.log" 2>&1 &
+    echo $! > "$dir/geoip_pid"
+    geoip_section="url = \"http://127.0.0.1:$geoip_port/Country.mmdb\"
+cache_dir = \"$dir/geoip-cache\"
+update_interval_hours = 1"
+  fi
+
   cat > "$dir/domains.txt" <<'EOF'
 # v2fly text format, loaded through rule #4 (domain_list_file)
 domain:example.org
@@ -115,7 +170,7 @@ listen = ["127.0.0.1:$port", "[::1]:$port"]
 log_level = "info"
 
 [geoip]
-path = "$mmdb"
+$geoip_section
 
 [cache]
 enabled = $cache_enabled
@@ -319,6 +374,11 @@ cmd_stop() {
       for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
     fi
     rm -f "$dir/pid"
+  fi
+  if [[ -f "$dir/geoip_pid" ]]; then
+    pid="$(cat "$dir/geoip_pid")"
+    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -qF -- "$dir"; then kill "$pid"; fi
+    rm -f "$dir/geoip_pid"
   fi
   if [[ -f "$dir/stall_pid" ]]; then
     pid="$(cat "$dir/stall_pid")"
