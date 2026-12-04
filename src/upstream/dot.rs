@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, OpCode, Query};
 use hickory_proto::serialize::binary::BinDecodable;
 use rustls::pki_types::ServerName;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -166,11 +166,17 @@ impl DotClient {
 
     /// Send a DNS query over an idle connection, or a new one. The server may have closed
     /// the idle connection, or left a reply to an earlier query on it, so a failure there
-    /// is retried once on a new connection.
+    /// is retried once on a new connection. Only a standard query is: anything else, such
+    /// as an UPDATE, may have been applied before the failure, so it goes on a new
+    /// connection and is sent once.
     async fn send_query(&self, message: &Message) -> Result<Message> {
         let framed = length_prefixed(message)?;
 
-        if let Some(mut stream) = self.take_idle() {
+        let idle = match message.op_code() {
+            OpCode::Query => self.take_idle(),
+            _ => None,
+        };
+        if let Some(mut stream) = idle {
             match ask(&mut stream, &framed, message).await {
                 Ok(reply) => {
                     self.put_idle(stream);
@@ -270,7 +276,7 @@ impl UpstreamClient for DotClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::op::MessageType;
     use hickory_proto::rr::{Name, RecordType};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -462,6 +468,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.queries()[0].name().to_string(), "b.example.com.");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_update_goes_on_a_new_connection_so_it_is_never_sent_twice() {
+        let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
+        let client = local_client(server);
+
+        client
+            .query(create_test_query("a.example.com"))
+            .await
+            .unwrap();
+        let mut update = create_test_query("example.com");
+        update.set_op_code(OpCode::Update);
+        let reply = client.query(update).await.unwrap();
+
+        assert_eq!(reply.op_code(), OpCode::Update);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
