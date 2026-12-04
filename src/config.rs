@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -41,6 +42,31 @@ pub struct ServerConfig {
     /// Log level (trace, debug, info, warn, error)
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// How long an attempt waits for an upstream while a later upstream in its order is
+    /// left to try
+    #[serde(default = "default_attempt_timeout_ms")]
+    pub attempt_timeout_ms: u64,
+}
+
+fn default_attempt_timeout_ms() -> u64 {
+    2000
+}
+
+/// The upstreams' own query timeout. An attempt timeout this long or longer never cuts an
+/// attempt short.
+const UPSTREAM_TIMEOUT_MS: u64 = 10_000;
+
+impl ServerConfig {
+    fn validate(&self) -> Result<()> {
+        if !(1..UPSTREAM_TIMEOUT_MS).contains(&self.attempt_timeout_ms) {
+            anyhow::bail!(
+                "server.attempt_timeout_ms must be between 1 and {}, got {}",
+                UPSTREAM_TIMEOUT_MS - 1,
+                self.attempt_timeout_ms
+            );
+        }
+        Ok(())
+    }
 }
 
 fn default_listen() -> Vec<SocketAddr> {
@@ -371,8 +397,8 @@ pub enum UpstreamConfig {
         edns_client_ip: EdnsClientIp,
         /// Rate limit: the most queries per second sent through one egress IP
         max_qps: Option<NonZeroU32>,
-        /// Upstream that takes the queries over the rate limit
-        fallback: Option<String>,
+        /// Removed setting, read only to reject it with a pointer to the upstream order
+        fallback: Option<IgnoredAny>,
     },
     /// DNS over TLS
     Dot {
@@ -387,8 +413,8 @@ pub enum UpstreamConfig {
         edns_client_ip: EdnsClientIp,
         /// Rate limit: the most queries per second sent through one egress IP
         max_qps: Option<NonZeroU32>,
-        /// Upstream that takes the queries over the rate limit
-        fallback: Option<String>,
+        /// Removed setting, read only to reject it with a pointer to the upstream order
+        fallback: Option<IgnoredAny>,
     },
 }
 
@@ -414,10 +440,10 @@ impl UpstreamConfig {
         }
     }
 
-    pub fn fallback(&self) -> Option<&String> {
+    fn has_fallback(&self) -> bool {
         match self {
-            UpstreamConfig::Doh { fallback, .. } => fallback.as_ref(),
-            UpstreamConfig::Dot { fallback, .. } => fallback.as_ref(),
+            UpstreamConfig::Doh { fallback, .. } => fallback.is_some(),
+            UpstreamConfig::Dot { fallback, .. } => fallback.is_some(),
         }
     }
 }
@@ -509,8 +535,9 @@ pub struct Rule {
     /// Local file paths containing domain lists
     #[serde(default)]
     pub domain_list_file: Vec<String>,
-    /// Upstream name to use when matched
-    pub upstream: String,
+    /// Upstream order to use when matched
+    #[serde(deserialize_with = "deserialize_upstream_order")]
+    pub upstream: Vec<String>,
     /// Override proxy for this rule (reference to [proxies.xxx])
     pub proxy: Option<String>,
     /// Override EDNS client IP for this rule
@@ -520,8 +547,9 @@ pub struct Rule {
 /// Default/fallback routing configuration
 #[derive(Debug, Deserialize)]
 pub struct DefaultConfig {
-    /// Default upstream (used when no rule matches)
-    pub upstream: String,
+    /// Default upstream order (used when no rule matches)
+    #[serde(deserialize_with = "deserialize_upstream_order")]
+    pub upstream: Vec<String>,
     /// Default proxy (optional)
     pub proxy: Option<String>,
     /// Default EDNS client IP mode
@@ -540,8 +568,29 @@ pub struct DefaultConfig {
 pub struct GeoIpCheck {
     /// Two-letter country code the answer's addresses should be in, such as "CN"
     pub country: String,
-    /// Upstream asked instead, with its own proxy and EDNS mode
-    pub upstream: String,
+    /// Upstream order asked instead, each with its own proxy and EDNS mode
+    #[serde(deserialize_with = "deserialize_upstream_order")]
+    pub upstream: Vec<String>,
+}
+
+/// An upstream order: one upstream name, or a list of them tried in turn.
+fn deserialize_upstream_order<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match OneOrMany::deserialize(deserializer) {
+        Ok(OneOrMany::One(name)) => Ok(vec![name]),
+        Ok(OneOrMany::Many(names)) => Ok(names),
+        Err(_) => Err(serde::de::Error::custom(
+            "upstream must be an upstream name or a list of upstream names",
+        )),
+    }
 }
 
 impl Config {
@@ -571,15 +620,11 @@ impl Config {
                 .with_context(|| format!("Invalid proxy '{}'", name))?;
         }
 
-        // Check that all referenced upstreams exist
-        for rule in &self.rules {
-            if !self.upstreams.contains_key(&rule.upstream) {
-                anyhow::bail!(
-                    "Rule references unknown upstream '{}'. Available: {:?}",
-                    rule.upstream,
-                    self.upstreams.keys().collect::<Vec<_>>()
-                );
-            }
+        self.server.validate()?;
+
+        // Check that every upstream order is valid
+        for (idx, rule) in self.rules.iter().enumerate() {
+            self.validate_upstream_order(&format!("Rule #{}", idx + 1), &rule.upstream)?;
             // Check proxy references in rules
             if let Some(ref proxy_name) = rule.proxy
                 && !self.proxies.contains_key(proxy_name)
@@ -592,13 +637,7 @@ impl Config {
             }
         }
 
-        // Check default upstream
-        if !self.upstreams.contains_key(&self.default.upstream) {
-            anyhow::bail!(
-                "Default upstream '{}' not found in upstreams",
-                self.default.upstream
-            );
-        }
+        self.validate_upstream_order("[default]", &self.default.upstream)?;
 
         if let Some(check) = &self.default.geoip_check {
             if check.country.len() != 2 || !check.country.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -607,12 +646,7 @@ impl Config {
                     check.country
                 );
             }
-            if !self.upstreams.contains_key(&check.upstream) {
-                anyhow::bail!(
-                    "default.geoip_check.upstream '{}' not found in upstreams",
-                    check.upstream
-                );
-            }
+            self.validate_upstream_order("[default.geoip_check]", &check.upstream)?;
         }
 
         // Check proxy reference in default config
@@ -658,7 +692,18 @@ impl Config {
             }
         }
 
-        self.validate_fallbacks()?;
+        if let Some(name) = self
+            .upstreams
+            .iter()
+            .find_map(|(name, upstream)| upstream.has_fallback().then_some(name))
+        {
+            anyhow::bail!(
+                "Upstream '{}' sets fallback, which was removed; list the upstreams in order \
+                 in the rule's upstream instead, such as upstream = [\"{}\", \"other\"]",
+                name,
+                name
+            );
+        }
 
         if let Some(web) = &self.web {
             web.validate()?;
@@ -695,41 +740,23 @@ impl Config {
         Ok(())
     }
 
-    /// Check each upstream's `fallback`: it names an existing upstream, needs a `max_qps`
-    /// to ever be used, and following fallbacks never comes back to an upstream already seen.
-    fn validate_fallbacks(&self) -> Result<()> {
-        for (name, upstream) in &self.upstreams {
-            let Some(fallback) = upstream.fallback() else {
-                continue;
-            };
-            if !self.upstreams.contains_key(fallback) {
+    /// Check an upstream order: not empty, each name a known upstream, none twice.
+    fn validate_upstream_order(&self, owner: &str, order: &[String]) -> Result<()> {
+        if order.is_empty() {
+            anyhow::bail!("{} has an empty upstream list", owner);
+        }
+        let mut seen = HashSet::new();
+        for name in order {
+            if !self.upstreams.contains_key(name) {
                 anyhow::bail!(
-                    "Upstream '{}' has unknown fallback '{}'. Available: {:?}",
+                    "{} references unknown upstream '{}'. Available: {:?}",
+                    owner,
                     name,
-                    fallback,
                     self.upstreams.keys().collect::<Vec<_>>()
                 );
             }
-            if upstream.max_qps().is_none() {
-                anyhow::bail!(
-                    "Upstream '{}' has a fallback but no max_qps, so the fallback is never used",
-                    name
-                );
-            }
-            let mut seen = HashSet::from([name.as_str()]);
-            let mut next = Some(fallback);
-            while let Some(current) = next {
-                if !seen.insert(current.as_str()) {
-                    anyhow::bail!(
-                        "Upstream '{}' has a fallback chain that loops back to '{}'",
-                        name,
-                        current
-                    );
-                }
-                next = self
-                    .upstreams
-                    .get(current)
-                    .and_then(UpstreamConfig::fallback);
+            if !seen.insert(name) {
+                anyhow::bail!("{} lists upstream '{}' twice", owner, name);
             }
         }
         Ok(())
@@ -832,7 +859,7 @@ local_ip = "203.0.113.10"
         assert_eq!(config.rules.len(), 2);
 
         // Test default config
-        assert_eq!(config.default.upstream, "cloudflare");
+        assert_eq!(config.default.upstream, ["cloudflare"]);
         assert_eq!(config.default.proxy, Some("us".to_string()));
 
         // Test proxy resolution
@@ -931,7 +958,7 @@ upstream = "cloudflare"
 "#;
 
         let config = Config::parse(toml).unwrap();
-        assert_eq!(config.default.upstream, "cloudflare");
+        assert_eq!(config.default.upstream, ["cloudflare"]);
         assert_eq!(config.default.proxy, None);
     }
 
@@ -1045,8 +1072,8 @@ upstream = "alidns"
         let config = parse_with_geoip_check("country = \"CN\"\nupstream = \"cloudflare\"").unwrap();
         let check = config.default.geoip_check.unwrap();
         assert_eq!(
-            (check.country.as_str(), check.upstream.as_str()),
-            ("CN", "cloudflare")
+            (check.country.as_str(), check.upstream.as_slice()),
+            ("CN", ["cloudflare".to_string()].as_slice())
         );
     }
 
@@ -1060,7 +1087,7 @@ upstream = "alidns"
             ("country = \"C1\"\nupstream = \"cloudflare\"", "two-letter"),
             (
                 "country = \"CN\"\nupstream = \"missing\"",
-                "'missing' not found",
+                "unknown upstream 'missing'",
             ),
         ] {
             let err = parse_with_geoip_check(check).unwrap_err().to_string();
@@ -1137,47 +1164,112 @@ upstream = "a"
     }
 
     #[test]
-    fn rate_limit_and_fallback_parse_on_doh_and_dot() {
-        let config = parse_with_limits(
-            "max_qps = 20\nfallback = \"b\"",
-            "max_qps = 15\nfallback = \"c\"",
-            "",
-        )
-        .unwrap();
-        let limits = |name: &str| {
-            let upstream = &config.upstreams[name];
-            (
-                upstream.max_qps().map(NonZeroU32::get),
-                upstream.fallback().cloned(),
+    fn rate_limit_parses_on_doh_and_dot() {
+        let config = parse_with_limits("max_qps = 20", "max_qps = 15", "").unwrap();
+        let limit = |name: &str| config.upstreams[name].max_qps().map(NonZeroU32::get);
+        assert_eq!(
+            (limit("a"), limit("b"), limit("c")),
+            (Some(20), Some(15), None)
+        );
+        assert!(
+            format!(
+                "{:#}",
+                parse_with_limits("max_qps = 0", "", "").unwrap_err()
             )
-        };
-        assert_eq!(limits("a"), (Some(20), Some("b".to_string())));
-        assert_eq!(limits("b"), (Some(15), Some("c".to_string())));
-        assert_eq!(limits("c"), (None, None));
+            .contains("nonzero")
+        );
     }
 
     #[test]
-    fn bad_rate_limit_or_fallback_is_rejected() {
-        let cases = [
-            ("max_qps = 0", "", "", "nonzero"),
+    fn a_leftover_fallback_fails_startup_with_a_pointer_to_the_upstream_order() {
+        let err = format!(
+            "{:#}",
+            parse_with_limits("max_qps = 5\nfallback = \"b\"", "", "").unwrap_err()
+        );
+        assert!(
+            err.contains("Upstream 'a' sets fallback, which was removed"),
+            "{err}"
+        );
+        assert!(err.contains("upstream = [\"a\", \"other\"]"), "{err}");
+    }
+
+    /// Upstreams a, b, and c, and one rule with `upstream` set to `order`.
+    fn parse_with_order(order: &str) -> Result<Config> {
+        Config::parse(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:53"
+
+[geoip]
+path = "/path/to/db.mmdb"
+
+[upstreams.a]
+type = "doh"
+url = "https://223.5.5.5/dns-query"
+
+[upstreams.b]
+type = "doh"
+url = "https://1.12.12.12/dns-query"
+
+[[rules]]
+domain = ["x.test"]
+upstream = {order}
+
+[default]
+upstream = "a"
+"#
+        ))
+    }
+
+    #[test]
+    fn upstream_takes_one_name_or_a_list_in_order() {
+        assert_eq!(parse_with_order("\"b\"").unwrap().rules[0].upstream, ["b"]);
+        assert_eq!(
+            parse_with_order("[\"b\", \"a\"]").unwrap().rules[0].upstream,
+            ["b", "a"]
+        );
+    }
+
+    #[test]
+    fn a_bad_upstream_order_is_rejected() {
+        for (order, expected) in [
+            ("[]", "Rule #1 has an empty upstream list"),
+            ("[\"a\", \"a\"]", "Rule #1 lists upstream 'a' twice"),
             (
-                "max_qps = 5\nfallback = \"nope\"",
-                "",
-                "",
-                "unknown fallback 'nope'",
+                "[\"a\", \"nope\"]",
+                "Rule #1 references unknown upstream 'nope'",
             ),
-            ("fallback = \"b\"", "", "", "no max_qps"),
-            ("max_qps = 5\nfallback = \"a\"", "", "", "loops back to 'a'"),
             (
-                "max_qps = 5\nfallback = \"b\"",
-                "max_qps = 5\nfallback = \"c\"",
-                "max_qps = 5\nfallback = \"a\"",
-                "loops back to",
+                "5",
+                "upstream must be an upstream name or a list of upstream names",
             ),
-        ];
-        for (a, b, c, expected) in cases {
-            let err = format!("{:#}", parse_with_limits(a, b, c).unwrap_err());
+        ] {
+            let err = format!("{:#}", parse_with_order(order).unwrap_err());
             assert!(err.contains(expected), "{expected}: {err}");
+        }
+    }
+
+    #[test]
+    fn attempt_timeout_defaults_to_two_seconds_and_must_stay_below_the_upstream_timeout() {
+        let with = |line: &str| {
+            Config::parse(&format!(
+                "[server]\n{line}\n[geoip]\npath = \"/x.mmdb\"\n[upstreams.a]\ntype = \"doh\"\nurl = \"https://a.invalid/dns-query\"\n[default]\nupstream = \"a\"\n"
+            ))
+        };
+        assert_eq!(with("").unwrap().server.attempt_timeout_ms, 2000);
+        assert_eq!(
+            with("attempt_timeout_ms = 9999")
+                .unwrap()
+                .server
+                .attempt_timeout_ms,
+            9999
+        );
+        for bad in [0, 10_000] {
+            let err = format!(
+                "{:#}",
+                with(&format!("attempt_timeout_ms = {bad}")).unwrap_err()
+            );
+            assert!(err.contains("between 1 and 9999"), "{err}");
         }
     }
 }

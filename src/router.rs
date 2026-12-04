@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{Level, debug, info, trace, warn};
 
@@ -22,15 +22,12 @@ use crate::rate_limit::RateLimiter;
 use crate::server::error_response;
 use crate::upstream::{self, UpstreamClient};
 
-/// Where a query goes once routed: an upstream client plus the ECS to attach.
-/// Built once at startup for every rule and for the default.
+/// One upstream of an upstream order: an upstream client plus the ECS to attach.
 struct Route {
     upstream_name: String,
     proxy_name: Option<String>,
     edns_subnet: Option<EdnsSubnet>,
     endpoint: Endpoint,
-    /// Route to the upstream's fallback, taking the queries over its rate limit
-    fallback: Option<Box<Route>>,
 }
 
 /// The client for one (upstream, proxy) pair and its rate limit, shared by every route using it.
@@ -40,38 +37,44 @@ struct Endpoint {
     limiter: Option<Arc<RateLimiter>>,
 }
 
+/// The routes a rule, the default, or the GeoIP check tries in turn. Built once at startup.
+/// It is never empty, so it is kept as the routes before the last one, and the last one.
+struct UpstreamOrder {
+    earlier: Vec<Route>,
+    last: Route,
+}
+
+/// Routes to ask in turn, as `ask` takes them: the earlier ones, then the last one.
+type RouteSpan<'a> = (&'a [Route], &'a Route);
+
+impl UpstreamOrder {
+    fn all(&self) -> RouteSpan<'_> {
+        (&self.earlier, &self.last)
+    }
+
+    /// The part of this order a GeoIP check asks for an answer `answered` gave, and whether
+    /// the order goes on to `answered`'s destination after it: asking that again would
+    /// repeat the query, so the answer stands instead. `None` when the order starts there.
+    fn before(&self, answered: &Route) -> Option<(RouteSpan<'_>, bool)> {
+        let reached = self
+            .earlier
+            .iter()
+            .position(|route| route.same_destination(answered))
+            .or_else(|| {
+                self.last
+                    .same_destination(answered)
+                    .then_some(self.earlier.len())
+            });
+        match reached {
+            Some(index) => self.earlier[..index]
+                .split_last()
+                .map(|(last, earlier)| ((earlier, last), true)),
+            None => Some((self.all(), false)),
+        }
+    }
+}
+
 impl Route {
-    /// The first route along the fallback chain with rate limit left, taking one query of
-    /// its limit; `None` when every limit on the chain is used up.
-    fn take(&self) -> Option<&Route> {
-        let mut route = self;
-        loop {
-            if route.try_acquire() {
-                return Some(route);
-            }
-            route = route.fallback.as_deref()?;
-        }
-    }
-
-    /// `take` for a query that `answered` already answered: `None` when the chain reaches
-    /// `answered`'s destination before a route with rate limit left, since asking it again
-    /// would repeat the query; `Some(None)` when every limit before it is used up.
-    fn take_unless_reaching(&self, answered: &Route) -> Option<Option<&Route>> {
-        let mut route = self;
-        loop {
-            if route.same_destination(answered) {
-                return None;
-            }
-            if route.try_acquire() {
-                return Some(Some(route));
-            }
-            match route.fallback.as_deref() {
-                Some(next) => route = next,
-                None => return Some(None),
-            }
-        }
-    }
-
     /// Take one query of this route's rate limit; always true without a limit.
     fn try_acquire(&self) -> bool {
         self.endpoint
@@ -118,7 +121,7 @@ struct CompiledRule {
     domains: DomainMatcher,
     /// Rule index (for logging)
     rule_index: usize,
-    route: Route,
+    order: UpstreamOrder,
 }
 
 /// Builds the client for an upstream: `(label, upstream, proxy) -> client`.
@@ -128,20 +131,22 @@ type Connect<'a> = dyn FnMut(String, &UpstreamConfig, Option<&ProxyConfig>) -> R
 /// The routing table: rules in order, then the default route.
 struct Routes {
     rules: Vec<CompiledRule>,
-    default: Route,
+    default: UpstreamOrder,
     /// Re-asks a default-route query whose answer is outside a country
     geoip_check: Option<GeoIpCheckRoute>,
+    /// How long an attempt waits while a later upstream in its order is left to try
+    attempt_timeout: Duration,
 }
 
 /// The compiled `[default.geoip_check]`.
 struct GeoIpCheckRoute {
     /// Uppercase two-letter country code
     country: String,
-    route: Route,
+    order: UpstreamOrder,
 }
 
 impl Routes {
-    /// Compile every rule and the default into a `Route`. `domain_lists[i]` holds the
+    /// Compile every rule and the default into an `UpstreamOrder`. `domain_lists[i]` holds the
     /// loaded domain lists of `config.rules[i]`, merged here with the rule's own entries.
     /// Clients and rate limits are shared per (upstream, proxy).
     fn compile(
@@ -152,7 +157,7 @@ impl Routes {
         let mut clients = HashMap::new();
         let mut rules = Vec::new();
         for (idx, (rule, loaded_domains)) in config.rules.iter().zip(domain_lists).enumerate() {
-            let route = build_route(
+            let order = build_order(
                 config,
                 &rule.upstream,
                 rule.proxy.as_ref(),
@@ -165,11 +170,11 @@ impl Routes {
                 domains: DomainMatcher::new(&rule_domains(rule, loaded_domains))
                     .with_context(|| format!("Rule #{}", rule_index))?,
                 rule_index,
-                route,
+                order,
             });
         }
         // The default's EDNS mode always comes from [default], never from the upstream.
-        let default = build_route(
+        let default = build_order(
             config,
             &config.default.upstream,
             config.default.proxy.as_ref(),
@@ -177,11 +182,11 @@ impl Routes {
             &mut clients,
             connect,
         )?;
-        // The check's upstream uses its own proxy and EDNS mode.
+        // The check's upstreams use their own proxy and EDNS mode.
         let geoip_check = match &config.default.geoip_check {
             Some(check) => Some(GeoIpCheckRoute {
                 country: check.country.to_ascii_uppercase(),
-                route: build_route(config, &check.upstream, None, None, &mut clients, connect)?,
+                order: build_order(config, &check.upstream, None, None, &mut clients, connect)?,
             }),
             None => None,
         };
@@ -189,17 +194,18 @@ impl Routes {
             rules,
             default,
             geoip_check,
+            attempt_timeout: Duration::from_millis(config.server.attempt_timeout_ms),
         })
     }
 
-    /// Pick the route for a query name passed through `normalize_name`: the first matching
+    /// Pick the upstream order for a query name passed through `normalize_name`: the first matching
     /// rule, else the default.
-    fn select(&self, name: &str) -> (&Route, Option<MatchInfo>) {
+    fn select(&self, name: &str) -> (&UpstreamOrder, Option<MatchInfo>) {
         self.match_domain_rules(name)
             .unwrap_or((&self.default, None))
     }
 
-    fn match_domain_rules(&self, name: &str) -> Option<(&Route, Option<MatchInfo>)> {
+    fn match_domain_rules(&self, name: &str) -> Option<(&UpstreamOrder, Option<MatchInfo>)> {
         self.rules.iter().find_map(|compiled| {
             let hit = compiled.domains.matches(name)?;
             let info = MatchInfo {
@@ -207,7 +213,7 @@ impl Routes {
                 matched_value: hit.value.to_string(),
                 rule_index: compiled.rule_index,
             };
-            Some((&compiled.route, Some(info)))
+            Some((&compiled.order, Some(info)))
         })
     }
 }
@@ -224,8 +230,32 @@ fn rule_domains(rule: &Rule, loaded: DomainList) -> DomainList {
     list
 }
 
-/// Build one route. Rule and default share this: an override wins over the upstream's
-/// own proxy / EDNS mode. A fallback route uses its upstream's own proxy and EDNS mode.
+/// Build an upstream order from upstream names. Rule and default share this: an override
+/// wins over each upstream's own proxy / EDNS mode.
+fn build_order(
+    config: &Config,
+    upstream_names: &[String],
+    proxy_override: Option<&String>,
+    edns_override: Option<&EdnsClientIp>,
+    endpoints: &mut HashMap<(String, Option<String>), Endpoint>,
+    connect: &mut Connect,
+) -> Result<UpstreamOrder> {
+    let mut earlier = Vec::with_capacity(upstream_names.len());
+    for name in upstream_names {
+        earlier.push(build_route(
+            config,
+            name,
+            proxy_override,
+            edns_override,
+            endpoints,
+            connect,
+        )?);
+    }
+    let last = earlier.pop().context("Empty upstream list")?;
+    Ok(UpstreamOrder { earlier, last })
+}
+
+/// Build the route to one upstream.
 fn build_route(
     config: &Config,
     upstream_name: &str,
@@ -261,20 +291,11 @@ fn build_route(
             endpoint
         }
     };
-    // Config validation rejects fallback loops, so this recursion ends.
-    let fallback = match upstream.fallback() {
-        Some(name) => Some(Box::new(build_route(
-            config, name, None, None, endpoints, connect,
-        )?)),
-        None => None,
-    };
-
     Ok(Route {
         upstream_name: upstream_name.to_string(),
         proxy_name,
         edns_subnet,
         endpoint,
-        fallback,
     })
 }
 
@@ -609,8 +630,7 @@ impl Router {
                 if coalesced {
                     log_coalesced(&"ServFail");
                 }
-                let error =
-                    "rate limit used up on every upstream of the fallback chain".to_string();
+                let error = "rate limit used up on every upstream in the order".to_string();
                 let rcode = ResponseCode::ServFail;
                 record(
                     Some(route),
@@ -689,8 +709,8 @@ impl Router {
         }
     }
 
-    /// Route `request`, whose question is `query`, and ask its upstream, overflowing along
-    /// the fallback chain and asking again for the GeoIP check; logs each answer it gets.
+    /// Route `request`, whose question is `query`, and ask its upstream order, then the
+    /// GeoIP check's when it applies; logs each answer it gets.
     /// `query_name` is the name as asked, for the log; `name` the one passed through
     /// `normalize_name`, for the rules.
     async fn forward(
@@ -702,14 +722,39 @@ impl Router {
         origin: Origin,
     ) -> Forwarded {
         let query_type = query.query_type();
+        let shown_name = query_name.trim_end_matches('.');
 
-        // Every rate limit along the route's fallback chain is used up: SERVFAIL without
-        // asking anyone. Logged at debug, because under load this happens for many packets.
+        // Logged at debug: the route record shows each upstream passed over and why.
+        let log_miss = |route: &Route, miss: &Miss| {
+            let via = route.proxy_name.as_deref().unwrap_or("direct");
+            match miss {
+                Miss::RateLimited => debug!(
+                    "{}{} {:?} -> {} via {} is over its rate limit, trying the next upstream",
+                    origin.tag(),
+                    shown_name,
+                    query_type,
+                    route.upstream_name,
+                    via
+                ),
+                Miss::Failed { error, .. } => debug!(
+                    "{}{} {:?} -> {} via {} failed, trying the next upstream: {:#}",
+                    origin.tag(),
+                    shown_name,
+                    query_type,
+                    route.upstream_name,
+                    via,
+                    error
+                ),
+            }
+        };
+
+        // Every rate limit in the order is used up: SERVFAIL without asking anyone. Logged
+        // at debug, because under load this happens for many packets.
         let rate_limited = |route_record: RouteRecord| {
             debug!(
-                "{}{} {:?} -> {} and its fallbacks are over their rate limits => ServFail",
+                "{}{} {:?} -> every upstream up to {} is over its rate limit => ServFail",
                 origin.tag(),
-                query_name.trim_end_matches('.'),
+                shown_name,
                 query_type,
                 route_record.upstream
             );
@@ -719,18 +764,18 @@ impl Router {
             })
         };
 
-        let (route, match_info) = self.routes.select(name);
+        let (order, match_info) = self.routes.select(name);
         let rule_index = match_info.as_ref().map(|m| m.rule_index as u32);
         let matched = match_info
             .as_ref()
             .map(|m| format!("{}:{}", m.match_type, m.matched_value));
-        let Some(taken) = route.take() else {
-            return rate_limited(describe_route(route, route, rule_index, matched));
-        };
-        let mut route_record = describe_route(route, taken, rule_index, matched);
-        let mut response = match taken.query(request.clone()).await {
-            Ok(response) => response,
-            Err(e) => return Forwarded::Failed(route_record, e),
+        let asked = self.ask(order.all(), true, request, &log_miss).await;
+        let mut route_record = describe_route(&asked, rule_index, matched);
+        let taken = asked.route;
+        let mut response = match asked.outcome {
+            Outcome::Answered(response) => response,
+            Outcome::RateLimited => return rate_limited(route_record),
+            Outcome::Failed(e) => return Forwarded::Failed(route_record, e),
         };
         // Countries are looked up for the description and for the GeoIP check, which only
         // a default-route answer gets.
@@ -753,28 +798,41 @@ impl Router {
 
         if let Some(check) = check
             && none_in_country(&located, &check.country)
-            // The check's chain may lead to where this answer came from; then it stands.
-            && let Some(checked) = check.route.take_unless_reaching(taken)
+            // The check's order may lead to where this answer came from; then it stands.
+            && let Some((routes, reaches)) = check.order.before(taken)
         {
-            log_answer(
-                origin,
-                query_name,
-                query_type,
-                &route_record,
-                &response,
-                &answers,
-            );
+            let checked = self.ask(routes, !reaches, request, &log_miss).await;
             let matched = Some(format!("geoip:!{}", check.country));
-            let Some(taken) = checked else {
-                return rate_limited(describe_route(&check.route, &check.route, None, matched));
+            let checked_record = describe_route(&checked, None, matched);
+            let log_first = || {
+                log_answer(
+                    origin,
+                    query_name,
+                    query_type,
+                    &route_record,
+                    &response,
+                    &answers,
+                );
             };
-            route_record = describe_route(&check.route, taken, None, matched);
-            response = match taken.query(request.clone()).await {
-                Ok(response) => response,
-                Err(e) => return Forwarded::Failed(route_record, e),
-            };
-            if described && let Some(geoip) = &geoip {
-                answers = describe_answers(&answer_countries(geoip, &response));
+            match checked.outcome {
+                Outcome::Answered(checked_response) => {
+                    log_first();
+                    route_record = checked_record;
+                    response = checked_response;
+                    if described && let Some(geoip) = &geoip {
+                        answers = describe_answers(&answer_countries(geoip, &response));
+                    }
+                }
+                // Every upstream before the one that gave the answer missed: it stands.
+                Outcome::RateLimited | Outcome::Failed(_) if reaches => {}
+                Outcome::RateLimited => {
+                    log_first();
+                    return rate_limited(checked_record);
+                }
+                Outcome::Failed(e) => {
+                    log_first();
+                    return Forwarded::Failed(checked_record, e);
+                }
             }
         }
 
@@ -791,6 +849,91 @@ impl Router {
             response,
             answers,
         }
+    }
+
+    /// Ask `routes` in turn until one answers. An upstream over its rate limit is passed
+    /// over without a query (overflow); a failed attempt moves on to the next upstream
+    /// (failover). `last_answers` is false when the answer being checked follows the last
+    /// route, as for a GeoIP check: the last route then gets the attempt timeout too.
+    async fn ask<'a>(
+        &self,
+        (earlier, last): RouteSpan<'a>,
+        last_answers: bool,
+        request: &Message,
+        log_miss: impl Fn(&Route, &Miss),
+    ) -> Asked<'a> {
+        let mut passed_over = String::new();
+        let mut sent = false;
+        for route in earlier {
+            match self.attempt(route, request, false).await {
+                Ok(response) => {
+                    return Asked {
+                        route,
+                        passed_over,
+                        outcome: Outcome::Answered(response),
+                    };
+                }
+                Err(miss) => {
+                    log_miss(route, &miss);
+                    sent |= matches!(miss, Miss::Failed { .. });
+                    if !passed_over.is_empty() {
+                        passed_over.push_str(", ");
+                    }
+                    // Writing to a String cannot fail
+                    let _ = write!(passed_over, "{}: {}", route.upstream_name, miss.reason());
+                }
+            }
+        }
+        let outcome = match self.attempt(last, request, last_answers).await {
+            Ok(response) => Outcome::Answered(response),
+            Err(Miss::Failed { error, .. }) => Outcome::Failed(error),
+            // An earlier attempt was sent, so this is a failure, not a rate-limited query
+            Err(Miss::RateLimited) if sent => Outcome::Failed(anyhow::anyhow!(
+                "rate limit used up on {}",
+                last.upstream_name
+            )),
+            Err(Miss::RateLimited) => Outcome::RateLimited,
+        };
+        Asked {
+            route: last,
+            passed_over,
+            outcome,
+        }
+    }
+
+    /// Send `request` along `route` when its rate limit allows. Unless the route is the
+    /// `last` one, with nothing to move on to, the attempt timeout cuts it short and a
+    /// SERVFAIL or REFUSED reply counts as a failure.
+    async fn attempt(&self, route: &Route, request: &Message, last: bool) -> Result<Message, Miss> {
+        if !route.try_acquire() {
+            return Err(Miss::RateLimited);
+        }
+        let failed = |reason, error| Miss::Failed { reason, error };
+        if last {
+            return route
+                .query(request.clone())
+                .await
+                .map_err(|e| failed("error", e));
+        }
+        let timeout = self.routes.attempt_timeout;
+        let response = match tokio::time::timeout(timeout, route.query(request.clone())).await {
+            Ok(result) => result.map_err(|e| failed("error", e))?,
+            Err(_) => {
+                return Err(failed(
+                    "timeout",
+                    anyhow::anyhow!("no answer within {} ms", timeout.as_millis()),
+                ));
+            }
+        };
+        let reason = match response.response_code() {
+            ResponseCode::ServFail => "ServFail",
+            ResponseCode::Refused => "Refused",
+            _ => return Ok(response),
+        };
+        Err(failed(
+            reason,
+            anyhow::anyhow!("the upstream answered {}", reason),
+        ))
     }
 
     /// Get cache statistics
@@ -867,9 +1010,9 @@ enum Forwarded {
         /// The response's addresses as logged, `ip(CC), ...`
         answers: Arc<str>,
     },
-    /// Every rate limit along the chain was used up, so no upstream was asked
+    /// Every rate limit in the order was used up, so no upstream was asked
     RateLimited(RouteRecord),
-    /// The upstream could not be reached or did not answer
+    /// No upstream in the order answered
     Failed(RouteRecord, anyhow::Error),
 }
 
@@ -895,22 +1038,53 @@ impl Forwarded {
     }
 }
 
-/// How a query was routed: `chosen` is the route its rule picked, `taken` the one along
-/// `chosen`'s fallback chain that it went to.
-fn describe_route(
-    chosen: &Route,
-    taken: &Route,
-    rule_index: Option<u32>,
-    matched: Option<String>,
-) -> RouteRecord {
+/// Why an upstream in an order did not give the answer.
+enum Miss {
+    /// Its rate limit was used up, so nothing was sent: an overflow
+    RateLimited,
+    /// The attempt failed: a failover. `reason` is its short form, as the route record
+    /// shows it.
+    Failed {
+        reason: &'static str,
+        error: anyhow::Error,
+    },
+}
+
+impl Miss {
+    fn reason(&self) -> &'static str {
+        match self {
+            Miss::RateLimited => "rate limited",
+            Miss::Failed { reason, .. } => reason,
+        }
+    }
+}
+
+/// How asking an upstream order ended.
+struct Asked<'a> {
+    /// The route that answered, or the last one when none did
+    route: &'a Route,
+    /// Each route before `route` and why it did not answer, as `name: reason, ...`
+    passed_over: String,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Answered(Message),
+    /// No attempt was sent: every rate limit in the order was used up
+    RateLimited,
+    Failed(anyhow::Error),
+}
+
+/// How a query was routed, from how asking its upstream order ended.
+fn describe_route(asked: &Asked, rule_index: Option<u32>, matched: Option<String>) -> RouteRecord {
+    let route = asked.route;
     RouteRecord {
         rule_index,
         matched,
-        upstream: taken.upstream_name.clone(),
-        proxy: taken.proxy_name.clone(),
-        ecs: taken.edns_subnet.as_ref().map(ecs_text),
-        overflow_from: (taken.upstream_name != chosen.upstream_name)
-            .then(|| chosen.upstream_name.clone()),
+        upstream: route.upstream_name.clone(),
+        proxy: route.proxy_name.clone(),
+        ecs: route.edns_subnet.as_ref().map(ecs_text),
+        passed_over: (!asked.passed_over.is_empty()).then(|| asked.passed_over.clone()),
         rate_limited: false,
     }
 }
@@ -925,8 +1099,8 @@ fn none_in_country(located: &[Located], country: &str) -> bool {
 
 /// Log where a query went and what came back, as
 /// `name TYPE [rule#N match | default] -> upstream via proxy [ECS:subnet] => answers`,
-/// with `(overflow from <upstream>)` after the proxy when a rate limit sent it to a fallback,
-/// and `[REFRESH] ` in front for a background refresh.
+/// with `(after <upstream>: <reason>, ...)` after the proxy when earlier upstreams in its
+/// order were passed over, and `[REFRESH] ` in front for a background refresh.
 fn log_answer(
     origin: Origin,
     query_name: &str,
@@ -943,8 +1117,8 @@ fn log_answer(
         (None, Some(matched)) => format!("default {}", matched),
         _ => "default".to_string(),
     };
-    let overflow = match &route.overflow_from {
-        Some(from) => format!(" (overflow from {})", from),
+    let passed_over = match &route.passed_over {
+        Some(passed_over) => format!(" (after {})", passed_over),
         None => String::new(),
     };
     info!(
@@ -955,7 +1129,7 @@ fn log_answer(
         label,
         route.upstream,
         route.proxy.as_deref().unwrap_or("direct"),
-        overflow,
+        passed_over,
         route.ecs.as_deref().unwrap_or("none"),
         result_text(response, answers)
     );
@@ -1102,8 +1276,8 @@ upstream = "check"
     ) -> (String, Option<String>, Option<usize>) {
         let mut message = Message::new();
         message.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        let (route, info) = routes.select(&normalize_name(name));
-        route.query(message).await.unwrap();
+        let (order, info) = routes.select(&normalize_name(name));
+        order.last.query(message).await.unwrap();
         let (label, sent) = seen.lock().unwrap().pop().unwrap();
         let ecs = extract_edns_client_subnet(&sent)
             .map(|s| format!("{}/{}", s.addr(), s.source_prefix()));
@@ -1166,6 +1340,7 @@ upstream = "check"
         routes
             .select(&normalize_name("unmatched.test."))
             .0
+            .last
             .query(message)
             .await
             .unwrap();
@@ -1182,181 +1357,6 @@ upstream = "check"
         assert_eq!(connected, vec!["up@p1", "up@p2", "check@p2"]);
     }
 
-    const RATE_LIMIT_CONFIG: &str = r#"
-[server]
-listen = "127.0.0.1:5353"
-
-[geoip]
-path = "/unused.mmdb"
-
-[proxies.p1]
-url = "socks5://127.0.0.1:1080"
-outbound_ip = "198.51.100.1"
-
-[proxies.p2]
-url = "socks5://127.0.0.1:1081"
-outbound_ip = "198.51.100.2"
-
-[upstreams.limited]
-type = "doh"
-url = "https://limited.invalid/dns-query"
-max_qps = 2
-fallback = "spare"
-
-[upstreams.spare]
-type = "doh"
-url = "https://spare.invalid/dns-query"
-proxy = "p2"
-edns_client_ip = "proxy"
-max_qps = 1
-
-[[rules]]
-domain = ["direct.test"]
-upstream = "limited"
-
-[[rules]]
-domain = ["proxied.test"]
-upstream = "limited"
-proxy = "p1"
-edns_client_ip = "203.0.113.0/24"
-
-[default]
-upstream = "spare"
-"#;
-
-    /// Where each of `count` queries for `name` goes: the client label, or `None` when
-    /// every rate limit on the chain is used up.
-    fn take_many(routes: &Routes, name: &str, count: usize) -> Vec<Option<String>> {
-        let (route, _) = routes.select(&normalize_name(name));
-        (0..count)
-            .map(|_| route.take().map(|r| r.endpoint.client.name().to_string()))
-            .collect()
-    }
-
-    /// Default `a` and GeoIP check `b` with the given extra lines each.
-    fn compile_check(a: &str, b: &str) -> Routes {
-        let config = format!(
-            r#"
-[server]
-listen = "127.0.0.1:5353"
-
-[geoip]
-path = "/unused.mmdb"
-
-[upstreams.a]
-type = "doh"
-url = "https://a.invalid/dns-query"
-{a}
-
-[upstreams.b]
-type = "doh"
-url = "https://b.invalid/dns-query"
-{b}
-
-[default]
-upstream = "a"
-
-[default.geoip_check]
-country = "CN"
-upstream = "b"
-"#
-        );
-        compile(&config).0
-    }
-
-    /// Send one default-route query, then run the GeoIP check on it; returns which
-    /// upstream answered first and what the check does ("ask <upstream>", "rate limited",
-    /// or "keep" when it would repeat the first query).
-    fn check_once(routes: &Routes) -> (String, String) {
-        let (route, _) = routes.select(&normalize_name("other.test."));
-        let taken = route.take().unwrap();
-        let check = &routes.geoip_check.as_ref().unwrap().route;
-        let step = match check.take_unless_reaching(taken) {
-            Some(Some(asked)) => format!("ask {}", asked.upstream_name),
-            Some(None) => "rate limited".to_string(),
-            None => "keep".to_string(),
-        };
-        (taken.upstream_name.clone(), step)
-    }
-
-    #[test]
-    fn test_geoip_check_whose_fallback_leads_back_keeps_the_answer() {
-        let routes = compile_check("max_qps = 2", "max_qps = 1\nfallback = \"a\"");
-        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
-        // b is used up and falls back to a, which gave the answer: no second query to a.
-        assert_eq!(check_once(&routes), ("a".into(), "keep".into()));
-    }
-
-    #[test]
-    fn test_default_overflowing_to_the_geoip_check_upstream_keeps_the_answer() {
-        let routes = compile_check("max_qps = 1\nfallback = \"b\"", "max_qps = 2");
-        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
-        assert_eq!(check_once(&routes), ("b".into(), "keep".into()));
-    }
-
-    #[test]
-    fn test_geoip_check_with_every_limit_used_up_is_rate_limited() {
-        let routes = compile_check("max_qps = 2", "max_qps = 1");
-        assert_eq!(check_once(&routes), ("a".into(), "ask b".into()));
-        assert_eq!(check_once(&routes), ("a".into(), "rate limited".into()));
-    }
-
-    #[test]
-    fn test_over_its_rate_limit_a_route_overflows_to_its_fallback_then_runs_out() {
-        let (routes, _, _) = compile(RATE_LIMIT_CONFIG);
-        assert_eq!(
-            take_many(&routes, "direct.test.", 4),
-            [
-                Some("limited@direct".to_string()),
-                Some("limited@direct".to_string()),
-                Some("spare@p2".to_string()),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn test_rate_limits_are_counted_per_upstream_and_proxy() {
-        let (routes, _, _) = compile(RATE_LIMIT_CONFIG);
-        take_many(&routes, "direct.test.", 2);
-        // limited@p1 has its own two queries; the default shares spare@p2 with the fallback.
-        assert_eq!(
-            take_many(&routes, "proxied.test.", 2),
-            [
-                Some("limited@p1".to_string()),
-                Some("limited@p1".to_string())
-            ]
-        );
-        assert_eq!(
-            take_many(&routes, "other.test.", 2),
-            [Some("spare@p2".to_string()), None]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_overflow_uses_the_fallback_upstreams_own_proxy_and_ecs() {
-        let (routes, _, seen) = compile(RATE_LIMIT_CONFIG);
-        take_many(&routes, "proxied.test.", 2);
-        let (route, _) = routes.select(&normalize_name("proxied.test."));
-        let taken = route.take().unwrap();
-        let record = describe_route(route, taken, Some(2), None);
-        assert_eq!(
-            (record.upstream.as_str(), record.proxy.as_deref()),
-            ("spare", Some("p2"))
-        );
-        assert_eq!(record.overflow_from.as_deref(), Some("limited"));
-
-        let mut message = Message::new();
-        message.add_query(Query::query(
-            Name::from_ascii("proxied.test.").unwrap(),
-            RecordType::A,
-        ));
-        taken.query(message).await.unwrap();
-        let (_, sent) = seen.lock().unwrap().pop().unwrap();
-        let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
-        assert_eq!(ecs.as_deref(), Some("198.51.100.2"));
-    }
-
     #[tokio::test]
     async fn test_geoip_check_route_uses_its_upstream_proxy_and_ecs() {
         let (routes, _, seen) = compile(CONFIG);
@@ -1368,7 +1368,7 @@ upstream = "b"
             Name::from_ascii("x.test.").unwrap(),
             RecordType::A,
         ));
-        check.route.query(message).await.unwrap();
+        check.order.last.query(message).await.unwrap();
         let (label, sent) = seen.lock().unwrap().pop().unwrap();
         let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
         assert_eq!(
@@ -1580,12 +1580,15 @@ upstream = "up"
         let (router, _records) = gated_router(&upstream, true, None);
         let key = || router.cache.key(&request(1, "lead.test.")).unwrap();
         let failed = || {
-            Forwarded::RateLimited(describe_route(
-                &router.routes.default,
-                &router.routes.default,
-                None,
-                None,
-            ))
+            Forwarded::RateLimited(RouteRecord {
+                rule_index: None,
+                matched: None,
+                upstream: "up".to_string(),
+                proxy: None,
+                ecs: None,
+                passed_over: None,
+                rate_limited: true,
+            })
         };
 
         let mut first = joined_lead(router.join_in_flight(Some(key())));
@@ -1812,5 +1815,363 @@ upstream = "check"
         assert!(!none_in_country(&[us, cn], "CN"));
         assert!(!none_in_country(&[cn], "CN"));
         assert!(!none_in_country(&[], "CN"));
+    }
+
+    /// What a scripted upstream does with each query it gets.
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// Answer with one A record
+        Answer,
+        /// Fail, the way a refused connection does
+        Fail,
+        /// Reply with this response code and no records
+        Reply(ResponseCode),
+        /// Never reply
+        Hang,
+        /// Answer after this many milliseconds
+        AnswerAfter(u64),
+    }
+
+    /// Follows its script and logs each query it gets by its client label, `name@via`.
+    struct ScriptedUpstream {
+        label: String,
+        script: Script,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UpstreamClient for ScriptedUpstream {
+        async fn query(&self, message: Message) -> Result<Message> {
+            self.calls.lock().unwrap().push(self.label.clone());
+            let mut response = message.clone();
+            response.set_message_type(hickory_proto::op::MessageType::Response);
+            match self.script {
+                Script::Fail => anyhow::bail!("connection refused"),
+                Script::Hang => std::future::pending().await,
+                Script::Reply(rcode) => {
+                    response.set_response_code(rcode);
+                    return Ok(response);
+                }
+                Script::AnswerAfter(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                Script::Answer => {}
+            }
+            response.add_answer(hickory_proto::rr::Record::from_rdata(
+                message.queries()[0].name().clone(),
+                300,
+                hickory_proto::rr::RData::A("93.184.215.14".parse().unwrap()),
+            ));
+            Ok(response)
+        }
+
+        fn name(&self) -> &str {
+            &self.label
+        }
+    }
+
+    /// Upstreams a, b, and c, each with `extra[i]` lines, an attempt timeout of 50 ms, the
+    /// cache off, and `tail` (rules and [default]) appended.
+    fn order_config(extra: [&str; 3], tail: &str) -> String {
+        let [a, b, c] = extra;
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+attempt_timeout_ms = 50
+
+[geoip]
+path = "/unused.mmdb"
+
+[cache]
+enabled = false
+
+[proxies.p1]
+url = "socks5://127.0.0.1:1080"
+outbound_ip = "198.51.100.1"
+
+[upstreams.a]
+type = "doh"
+url = "https://a.invalid/dns-query"
+{a}
+
+[upstreams.b]
+type = "doh"
+url = "https://b.invalid/dns-query"
+{b}
+
+[upstreams.c]
+type = "doh"
+url = "https://c.invalid/dns-query"
+{c}
+
+{tail}
+"#
+        )
+    }
+
+    /// A router over `config` whose upstreams follow `scripts`, by upstream name (any
+    /// upstream not listed answers). Returns it with the log of client labels asked, in
+    /// order, and the query records.
+    fn scripted_router(
+        config: &str,
+        scripts: &[(&str, Script)],
+    ) -> (
+        Arc<Router>,
+        Arc<Mutex<Vec<String>>>,
+        std::sync::mpsc::Receiver<QueryRecord>,
+    ) {
+        let config = Config::parse(config).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut connect = |label: String, _: &UpstreamConfig, _: Option<&ProxyConfig>| {
+            let upstream = label.split('@').next().unwrap();
+            let script = scripts
+                .iter()
+                .find(|(name, _)| *name == upstream)
+                .map_or(Script::Answer, |(_, script)| *script);
+            Ok(Arc::new(ScriptedUpstream {
+                label,
+                script,
+                calls: calls.clone(),
+            }) as Arc<dyn UpstreamClient>)
+        };
+        let lists = vec![DomainList::new(); config.rules.len()];
+        let (query_log, records) = QueryLog::channel();
+        let router = Router {
+            routes: Routes::compile(&config, lists, &mut connect).unwrap(),
+            geoip: Arc::new(GeoIpLookup::empty()),
+            cache: DnsCache::new(config.cache.clone()),
+            query_log: Some(query_log),
+            in_flight: InFlight::default(),
+        };
+        (Arc::new(router), calls, records)
+    }
+
+    /// Resolve `name` once; returns the reply's response code (or the error) and its record.
+    async fn resolve_once(
+        router: &Arc<Router>,
+        records: &std::sync::mpsc::Receiver<QueryRecord>,
+        name: &str,
+    ) -> (Result<ResponseCode, String>, RouteRecord) {
+        let result = router
+            .resolve(&request(1, name), [10, 0, 0, 1].into())
+            .await
+            .map(|reply| reply.response_code())
+            .map_err(|e| format!("{e:#}"));
+        let record = records.try_recv().unwrap();
+        (result, record.route.unwrap())
+    }
+
+    fn calls(log: &Mutex<Vec<String>>) -> Vec<String> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    const RULE_A_B: &str = "[[rules]]\ndomain_suffix = [\"rule.test\"]\nupstream = [\"a\", \"b\"]\n\n[default]\nupstream = \"c\"";
+
+    #[tokio::test]
+    async fn test_a_failed_attempt_fails_over_to_the_next_upstream() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[("a", Script::Fail)]);
+
+        let (result, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+        assert_eq!(
+            (route.upstream.as_str(), route.passed_over.as_deref()),
+            ("b", Some("a: error"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_servfail_or_refused_fails_over_but_the_last_upstreams_reply_is_returned() {
+        for (rcode, reason) in [
+            (ResponseCode::ServFail, "ServFail"),
+            (ResponseCode::Refused, "Refused"),
+        ] {
+            let config = order_config(["", "", ""], RULE_A_B);
+            let scripts = [("a", Script::Reply(rcode)), ("b", Script::Reply(rcode))];
+            let (router, log, records) = scripted_router(&config, &scripts);
+
+            let (result, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+            assert_eq!(result, Ok(rcode));
+            assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+            assert_eq!(route.upstream, "b");
+            assert_eq!(route.passed_over, Some(format!("a: {reason}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_attempt_with_an_upstream_left_to_try_is_cut_short_by_the_attempt_timeout() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[("a", Script::Hang)]);
+
+        let (result, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+        assert_eq!(route.passed_over.as_deref(), Some("a: timeout"));
+    }
+
+    #[tokio::test]
+    async fn test_the_last_upstream_is_not_cut_short_by_the_attempt_timeout() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let scripts = [("a", Script::Fail), ("b", Script::AnswerAfter(200))];
+        let (router, _log, records) = scripted_router(&config, &scripts);
+
+        let (result, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(route.upstream, "b");
+    }
+
+    #[tokio::test]
+    async fn test_when_every_upstream_fails_the_query_fails_with_the_last_error() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let scripts = [("a", Script::Hang), ("b", Script::Fail)];
+        let (router, _log, records) = scripted_router(&config, &scripts);
+
+        let (result, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+        assert_eq!(result, Err("connection refused".to_string()));
+        assert_eq!(
+            (route.upstream.as_str(), route.passed_over.as_deref()),
+            ("b", Some("a: timeout"))
+        );
+        assert!(!route.rate_limited);
+    }
+
+    #[tokio::test]
+    async fn test_an_upstream_over_its_rate_limit_is_passed_over_without_a_query() {
+        let config = order_config(["max_qps = 1", "max_qps = 1", ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[]);
+
+        let mut seen = Vec::new();
+        for name in ["one.rule.test.", "two.rule.test.", "three.rule.test."] {
+            let (result, route) = resolve_once(&router, &records, name).await;
+            seen.push((
+                result,
+                route.upstream,
+                route.passed_over,
+                route.rate_limited,
+            ));
+        }
+
+        let overflow = Some("a: rate limited".to_string());
+        assert_eq!(
+            seen,
+            [
+                (Ok(ResponseCode::NoError), "a".into(), None, false),
+                (
+                    Ok(ResponseCode::NoError),
+                    "b".into(),
+                    overflow.clone(),
+                    false
+                ),
+                (Ok(ResponseCode::ServFail), "b".into(), overflow, true),
+            ]
+        );
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+    }
+
+    #[tokio::test]
+    async fn test_a_query_that_failed_over_onto_a_full_upstream_failed_rather_than_was_rate_limited()
+     {
+        let config = order_config(["", "max_qps = 1", ""], RULE_A_B);
+        let (router, _log, records) = scripted_router(&config, &[("a", Script::Fail)]);
+        let _ = resolve_once(&router, &records, "one.rule.test.").await;
+
+        let (result, route) = resolve_once(&router, &records, "two.rule.test.").await;
+
+        assert_eq!(result, Err("rate limit used up on b".to_string()));
+        assert_eq!(route.passed_over.as_deref(), Some("a: error"));
+        assert!(!route.rate_limited);
+    }
+
+    #[tokio::test]
+    async fn test_every_upstream_in_a_rules_order_takes_the_rules_proxy() {
+        let tail = "[[rules]]\ndomain_suffix = [\"rule.test\"]\nupstream = [\"a\", \"b\"]\nproxy = \"p1\"\n\n[default]\nupstream = \"c\"";
+        let config = order_config(["", "", ""], tail);
+        let (router, log, records) = scripted_router(&config, &[("a", Script::Fail)]);
+
+        let (_, route) = resolve_once(&router, &records, "x.rule.test.").await;
+
+        assert_eq!(calls(&log), ["a@p1", "b@p1"]);
+        assert_eq!(route.proxy.as_deref(), Some("p1"));
+    }
+
+    /// Default order `default` and GeoIP check order `check`, country CN. The scripted
+    /// answer's address has no known country, so the check always asks again.
+    fn geoip_check_config(extra: [&str; 3], default: &str, check: &str) -> String {
+        order_config(
+            extra,
+            &format!(
+                "[default]\nupstream = {default}\n\n[default.geoip_check]\ncountry = \"CN\"\nupstream = {check}"
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_geoip_check_fails_over_like_any_upstream_order() {
+        let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"c\"]");
+        let (router, log, records) = scripted_router(&config, &[("b", Script::Fail)]);
+
+        let (result, route) = resolve_once(&router, &records, "geo.test.").await;
+
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(calls(&log), ["a@direct", "b@direct", "c@direct"]);
+        assert_eq!(
+            (route.upstream.as_str(), route.matched.as_deref()),
+            ("c", Some("geoip:!CN"))
+        );
+        assert_eq!(route.passed_over.as_deref(), Some("b: error"));
+    }
+
+    #[tokio::test]
+    async fn test_when_every_geoip_check_upstream_fails_the_query_fails_instead_of_keeping_the_answer()
+     {
+        let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"c\"]");
+        let scripts = [
+            ("b", Script::Fail),
+            ("c", Script::Reply(ResponseCode::ServFail)),
+        ];
+        let (router, _log, records) = scripted_router(&config, &scripts);
+
+        let (result, route) = resolve_once(&router, &records, "geo.test.").await;
+
+        // The last check upstream's own reply is what the client gets
+        assert_eq!(result, Ok(ResponseCode::ServFail));
+        assert_eq!(route.upstream, "c");
+
+        let scripts = [("b", Script::Fail), ("c", Script::Fail)];
+        let (router, _log, records) = scripted_router(&config, &scripts);
+        let (result, _) = resolve_once(&router, &records, "geo.test.").await;
+        assert_eq!(result, Err("connection refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_geoip_check_whose_order_reaches_the_answering_upstream_keeps_the_answer() {
+        // b fails, and asking a next would repeat the query that gave the answer
+        let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"a\"]");
+        let (router, log, records) = scripted_router(&config, &[("b", Script::Hang)]);
+
+        let (result, route) = resolve_once(&router, &records, "geo.test.").await;
+
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+        assert_eq!((route.upstream.as_str(), route.matched), ("a", None));
+    }
+
+    #[tokio::test]
+    async fn test_default_overflowing_to_the_geoip_check_upstream_keeps_the_answer() {
+        let config = geoip_check_config(["max_qps = 1", "", ""], "[\"a\", \"b\"]", "\"b\"");
+        let (router, log, records) = scripted_router(&config, &[]);
+
+        let _ = resolve_once(&router, &records, "one.test.").await;
+        assert_eq!(calls(&log), ["a@direct", "b@direct"]);
+        // a is full, so b answers, and the check would only ask b again
+        let (result, route) = resolve_once(&router, &records, "two.test.").await;
+        assert_eq!(result, Ok(ResponseCode::NoError));
+        assert_eq!(calls(&log), ["b@direct"]);
+        assert_eq!(route.passed_over.as_deref(), Some("a: rate limited"));
     }
 }

@@ -37,7 +37,7 @@ _Avoid_: statistics, stats page
 
 **GeoIP check**:
 Asking a second upstream when a query that matched no rule gets A/AAAA answers from the default upstream and none of them is in the expected country. The second answer is the one returned.
-_Avoid_: fallback (that word belongs to the rate limit), GeoIP routing
+_Avoid_: fallback, GeoIP routing
 
 **GeoIP update**:
 Downloading the GeoIP database again once the cached copy reaches its update interval, at startup or while running, and switching to it without a restart. A download that fails or is not a valid database changes nothing.
@@ -47,13 +47,25 @@ _Avoid_: GeoIP refresh (refresh belongs to the cache), reload
 The most queries per second Resolute sends to one upstream through one egress IP. Only queries actually sent count; cache answers do not.
 _Avoid_: quota, QPS cap
 
-**Fallback upstream**:
-The upstream a query goes to instead when its upstream's rate limit is used up. It uses its own proxy, ECS mode, and rate limit, and it is never used because an upstream failed.
-_Avoid_: backup upstream, secondary
+**Upstream order**:
+The upstreams a rule, the default, or the GeoIP check tries in turn for one query, until one answers.
+_Avoid_: upstream list, fallback chain, fallback upstream
+
+**Attempt**:
+Sending a query to one upstream of its upstream order.
+_Avoid_: try, request
+
+**Attempt timeout**:
+How long an attempt waits for a reply while a later upstream in its order is left to try. The last upstream in the order is not held to it.
+_Avoid_: per-upstream timeout
 
 **Overflow**:
-Sending a query to a fallback upstream because the chosen upstream's rate limit is used up. When every upstream along the fallback chain is full, the query gets SERVFAIL.
-_Avoid_: failover, spillover
+Passing over an upstream in an upstream order without an attempt, because its rate limit is used up. When every upstream in the order overflows, the query gets SERVFAIL.
+_Avoid_: skip, spillover, fallback
+
+**Failover**:
+Moving on to the next upstream in an upstream order because an attempt failed: no reply, no reply within the attempt timeout, or a SERVFAIL or REFUSED reply. NXDOMAIN and empty answers are answers, not failures.
+_Avoid_: retry, fallback
 
 **Optimistic cache**:
 Answering from a cache entry whose TTL has run out, for a limited time after it expired, instead of making the client wait for an upstream. Off unless configured.
