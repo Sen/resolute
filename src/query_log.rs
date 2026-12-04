@@ -32,9 +32,10 @@ pub struct QueryRecord {
     /// Lowercase, without the trailing dot
     pub name: String,
     pub query_type: String,
-    /// How the query was routed; `None` when the cache answered it, or when it was a
-    /// coalesced query whose leading query ended without an answer
-    pub route: Option<RouteRecord>,
+    /// How the query was routed; when the cache answered, how the cached answer was. `None`
+    /// for a coalesced query whose leading query ended without an answer. Shared with the
+    /// cache entry, so a cache hit does not copy it.
+    pub route: Option<Arc<RouteRecord>>,
     /// The cache answered: directly, or for the leading query a coalesced query waited for
     pub cached: bool,
     /// The cache answered with a stale answer from an expired entry
@@ -465,7 +466,7 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
         "SELECT rule_index,
             max(coalesce(substr(passed_over, 1, instr(passed_over, ':') - 1), upstream)),
             count(*) AS n FROM queries
-         WHERE time_ms >= ?1 AND upstream IS NOT NULL
+         WHERE time_ms >= ?1 AND upstream IS NOT NULL AND cached = 0
          GROUP BY rule_index ORDER BY n DESC, rule_index LIMIT ?2",
         params![since_ms, TOP_N],
         |row| {
@@ -554,7 +555,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
             let upstream: Option<String> = row.get(8)?;
             let route = match upstream {
                 None => None,
-                Some(upstream) => Some(RouteRecord {
+                Some(upstream) => Some(Arc::new(RouteRecord {
                     rule_index: row.get(6)?,
                     matched: row.get(7)?,
                     upstream,
@@ -562,7 +563,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     ecs: row.get(10)?,
                     passed_over: row.get(15)?,
                     rate_limited: row.get(16)?,
-                }),
+                })),
             };
             Ok(LogEntry {
                 id: row.get(0)?,
@@ -612,7 +613,7 @@ pub(crate) mod tests {
             client: client.parse().unwrap(),
             name: name.to_string(),
             query_type: "A".to_string(),
-            route: Some(RouteRecord {
+            route: Some(Arc::new(RouteRecord {
                 rule_index: Some(1),
                 matched: Some("domain_suffix:cn".to_string()),
                 upstream: "alidns".to_string(),
@@ -620,7 +621,7 @@ pub(crate) mod tests {
                 ecs: Some("203.0.113.10".to_string()),
                 passed_over: None,
                 rate_limited: false,
-            }),
+            })),
             cached: false,
             stale: false,
             coalesced: false,
@@ -631,8 +632,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// A cache hit on the answer `r` got: same route, no wait.
     fn cached(mut r: QueryRecord) -> QueryRecord {
-        r.route = None;
         r.cached = true;
         r.duration_ms = 0;
         r
@@ -664,7 +665,7 @@ pub(crate) mod tests {
     }
 
     fn overflowed(mut r: QueryRecord) -> QueryRecord {
-        let route = r.route.as_mut().unwrap();
+        let route = Arc::make_mut(r.route.as_mut().unwrap());
         route.passed_over = Some(format!("{}: rate limited", route.upstream));
         route.upstream = "dnspod".to_string();
         r
@@ -674,7 +675,7 @@ pub(crate) mod tests {
         let mut r = failed(r);
         r.error = Some("rate limit used up".to_string());
         r.duration_ms = 0;
-        r.route.as_mut().unwrap().rate_limited = true;
+        Arc::make_mut(r.route.as_mut().unwrap()).rate_limited = true;
         r
     }
 
@@ -912,7 +913,7 @@ pub(crate) mod tests {
     #[test]
     fn dashboard_counts_rates_and_rankings_since_the_cutoff() {
         let mut default_route = record("other.test", "10.0.0.2", 3 * HOUR_MS + 5);
-        if let Some(route) = default_route.route.as_mut() {
+        if let Some(route) = default_route.route.as_mut().map(Arc::make_mut) {
             route.rule_index = None;
             route.upstream = "cloudflare".to_string();
             route.proxy = Some("us".to_string());

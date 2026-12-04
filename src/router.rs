@@ -487,7 +487,7 @@ impl Router {
 
         trace!("Resolving {} {:?}", query_name, query_type);
 
-        let record = |route: Option<RouteRecord>,
+        let record = |route: Option<Arc<RouteRecord>>,
                       cached: bool,
                       stale: bool,
                       coalesced: bool,
@@ -523,7 +523,7 @@ impl Router {
                 result_text(&hit.reply, &hit.answers)
             );
             record(
-                None,
+                Some(hit.route.clone()),
                 true,
                 hit.stale,
                 false,
@@ -587,6 +587,7 @@ impl Router {
                 if let Some(hit) = self.cache.look_again(&leading.key, request).await {
                     leading.finish(|| Forwarded::Answered {
                         by: AnsweredBy::Cache { stale: hit.stale },
+                        route: hit.route.clone(),
                         response: hit.reply.clone(),
                         answers: hit.answers.clone(),
                     });
@@ -597,11 +598,16 @@ impl Router {
                     .forward(request, query, &query_name, key.name(), Origin::Client)
                     .await;
                 if let Forwarded::Answered {
-                    response, answers, ..
+                    route,
+                    response,
+                    answers,
+                    ..
                 } = &forwarded
                 {
                     // Before the followers go, so a query arriving after them hits the cache
-                    self.cache.store(key, response, answers.clone()).await;
+                    self.cache
+                        .store(key, response, answers.clone(), route.clone())
+                        .await;
                 }
                 leading.finish(|| forwarded.share());
                 (forwarded, false)
@@ -611,6 +617,7 @@ impl Router {
         match forwarded {
             Forwarded::Answered {
                 by,
+                route,
                 response,
                 answers,
             } => {
@@ -619,11 +626,19 @@ impl Router {
                     log_coalesced(&result_text(&reply, &answers));
                 }
                 let rcode = reply.response_code();
-                let (route, cached, stale) = match by {
-                    AnsweredBy::Upstream(route) => (Some(route), false, false),
-                    AnsweredBy::Cache { stale } => (None, true, stale),
+                let (cached, stale) = match by {
+                    AnsweredBy::Upstream => (false, false),
+                    AnsweredBy::Cache { stale } => (true, stale),
                 };
-                record(route, cached, stale, coalesced, rcode, Some(&answers), None);
+                record(
+                    Some(route),
+                    cached,
+                    stale,
+                    coalesced,
+                    rcode,
+                    Some(&answers),
+                    None,
+                );
                 Ok(reply)
             }
             Forwarded::RateLimited(route) => {
@@ -633,7 +648,7 @@ impl Router {
                 let error = "rate limit used up on every upstream in the order".to_string();
                 let rcode = ResponseCode::ServFail;
                 record(
-                    Some(route),
+                    Some(Arc::new(route)),
                     false,
                     false,
                     coalesced,
@@ -650,7 +665,7 @@ impl Router {
                 let error = format!("{:#}", e);
                 let rcode = ResponseCode::ServFail;
                 record(
-                    Some(route),
+                    Some(Arc::new(route)),
                     false,
                     false,
                     coalesced,
@@ -693,8 +708,11 @@ impl Router {
             .await;
         match forwarded {
             Forwarded::Answered {
-                response, answers, ..
-            } => self.cache.store(key, &response, answers).await,
+                route,
+                response,
+                answers,
+                ..
+            } => self.cache.store(key, &response, answers, route).await,
             // Logged by forward, at debug like any rate-limited query
             Forwarded::RateLimited(_) => {}
             Forwarded::Failed(route, e) => {
@@ -845,7 +863,8 @@ impl Router {
             &answers,
         );
         Forwarded::Answered {
-            by: AnsweredBy::Upstream(route_record),
+            by: AnsweredBy::Upstream,
+            route: Arc::new(route_record),
             response,
             answers,
         }
@@ -993,9 +1012,9 @@ impl Origin {
 
 /// How forwarding a query to the upstreams ended.
 /// Where a forwarded query's answer came from
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum AnsweredBy {
-    Upstream(RouteRecord),
+    Upstream,
     /// The cache, found by a leading query that looked again; a stale answer when
     /// `stale`, as in a cache hit
     Cache {
@@ -1006,6 +1025,8 @@ enum AnsweredBy {
 enum Forwarded {
     Answered {
         by: AnsweredBy,
+        /// How the query was routed; for a cache answer, how the cached answer was
+        route: Arc<RouteRecord>,
         response: Message,
         /// The response's addresses as logged, `ip(CC), ...`
         answers: Arc<str>,
@@ -1023,10 +1044,12 @@ impl Forwarded {
         match self {
             Forwarded::Answered {
                 by,
+                route,
                 response,
                 answers,
             } => Forwarded::Answered {
-                by: by.clone(),
+                by: *by,
+                route: route.clone(),
                 response: response.clone(),
                 answers: answers.clone(),
             },
@@ -1544,7 +1567,7 @@ upstream = "up"
     }
 
     #[tokio::test]
-    async fn test_a_cache_hit_records_the_answers_of_the_query_it_was_stored_by() {
+    async fn test_a_cache_hit_records_the_answers_and_route_of_the_query_it_was_stored_by() {
         let upstream = GatedUpstream::new(false);
         let (router, records) = gated_router(&upstream, true, None);
         upstream.gate.add_permits(1);
@@ -1563,8 +1586,11 @@ upstream = "up"
         for r in &records {
             assert_eq!(&*r.answers, "93.184.215.14(??)");
         }
-        // Both records share the one text kept with the cache entry, not copies of it
+        // Both records share the one text and route kept with the cache entry, not copies
         assert!(Arc::ptr_eq(&records[0].answers, &records[1].answers));
+        let routes: Vec<&Arc<RouteRecord>> = records.iter().flat_map(|r| &r.route).collect();
+        assert_eq!(routes.len(), 2);
+        assert!(Arc::ptr_eq(routes[0], routes[1]));
     }
 
     fn joined_lead(joined: Joined<'_>) -> Leading<'_> {
@@ -1957,7 +1983,7 @@ url = "https://c.invalid/dns-query"
             .map(|reply| reply.response_code())
             .map_err(|e| format!("{e:#}"));
         let record = records.try_recv().unwrap();
-        (result, record.route.unwrap())
+        (result, Arc::unwrap_or_clone(record.route.unwrap()))
     }
 
     fn calls(log: &Mutex<Vec<String>>) -> Vec<String> {

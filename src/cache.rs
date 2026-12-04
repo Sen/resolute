@@ -18,6 +18,7 @@ use tracing::{debug, trace};
 
 use crate::config::CacheConfig;
 use crate::domain_list::normalize_name;
+use crate::query_log::RouteRecord;
 
 /// What makes two requests the same question, with the same answer: the cache and the
 /// router's request coalescing share an answer only between requests with equal keys.
@@ -51,6 +52,8 @@ struct CachedResponse {
     response: Message,
     /// The response's addresses as the router logs them; they cannot change while cached
     answers: Arc<str>,
+    /// How the query that got the response was routed
+    route: Arc<RouteRecord>,
     stored_at: Instant,
     /// How long this entry is fresh (seconds)
     ttl_secs: u32,
@@ -102,6 +105,8 @@ pub struct CacheHit {
     pub reply: Message,
     /// The `answers` the response was stored with
     pub answers: Arc<str>,
+    /// The `route` the response was stored with
+    pub route: Arc<RouteRecord>,
     /// Built from an expired entry: the caller should start a background refresh
     pub stale: bool,
 }
@@ -228,6 +233,7 @@ impl DnsCache {
             return Some(CacheHit {
                 reply: reply_from_cache(&cached.response, request, cached.ttl_secs, elapsed),
                 answers: cached.answers.clone(),
+                route: cached.route.clone(),
                 stale: false,
             });
         }
@@ -238,6 +244,7 @@ impl DnsCache {
         Some(CacheHit {
             reply: stale_reply(&cached.response, request, self.config.optimistic_answer_ttl),
             answers: cached.answers.clone(),
+            route: cached.route.clone(),
             stale: true,
         })
     }
@@ -254,8 +261,15 @@ impl DnsCache {
     }
 
     /// Store the upstream `response` under `key`, if its response code is cacheable, with
-    /// `answers`, the router's description of its addresses, handed back on a hit.
-    pub async fn store(&self, key: &CacheKey, response: &Message, answers: Arc<str>) {
+    /// `answers`, the router's description of its addresses, and `route`, how it was
+    /// routed, both handed back on a hit.
+    pub async fn store(
+        &self,
+        key: &CacheKey,
+        response: &Message,
+        answers: Arc<str>,
+        route: Arc<RouteRecord>,
+    ) {
         let Some(ttl) = self.calculate_ttl(response) else {
             trace!("Not caching {:?}: {:?}", key, response.response_code());
             return;
@@ -279,6 +293,7 @@ impl DnsCache {
         let cached = CachedResponse {
             response: response.clone(),
             answers,
+            route,
             stored_at: Instant::now(),
             ttl_secs: ttl,
             keep_secs: u64::from(ttl)
@@ -482,8 +497,15 @@ mod tests {
     /// the cache gives it no key.
     async fn store(cache: &DnsCache, request: &Message, response: &Message) {
         if let Some(key) = cache.key(request) {
-            cache.store(&key, response, "".into()).await;
+            cache.store(&key, response, "".into(), route()).await;
         }
+    }
+
+    /// A route a response was stored with
+    fn route() -> Arc<RouteRecord> {
+        crate::query_log::tests::record("example.com", "10.0.0.1", 0)
+            .route
+            .unwrap()
     }
 
     /// `secs` seconds from now, as seen by a lookup.
@@ -695,17 +717,22 @@ mod tests {
         let first = request(1, "example.com.", RecordType::A);
         let fresh = response(&first, ResponseCode::NoError, Some(300));
         let key = cache.key(&first).unwrap();
-        cache.store(&key, &fresh, "192.0.2.1(US)".into()).await;
+        let route = route();
+        cache
+            .store(&key, &fresh, "192.0.2.1(US)".into(), route.clone())
+            .await;
 
         let hit = lookup_at(&cache, &first, later(100)).await.unwrap();
         assert!(!hit.stale);
         assert_eq!(hit.reply.answers()[0].ttl(), 200);
         assert_eq!(&*hit.answers, "192.0.2.1(US)");
+        assert_eq!(hit.route, route);
 
         let second = request(7, "example.com.", RecordType::A);
         let hit = lookup_at(&cache, &second, later(301)).await.unwrap();
         assert!(hit.stale);
         assert_eq!(&*hit.answers, "192.0.2.1(US)");
+        assert_eq!(hit.route, route);
         assert_eq!(hit.reply.id(), 7);
         assert_eq!(hit.reply.answers()[0].ttl(), 30);
         assert_eq!(hit.reply.answers()[0].data(), fresh.answers()[0].data());
