@@ -1,7 +1,7 @@
 //! DNS routing engine with rule-based upstream selection.
 
 use anyhow::{Context, Result};
-use hickory_proto::op::{Message, Query, ResponseCode};
+use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::collections::HashMap;
@@ -50,6 +50,11 @@ type RouteSpan<'a> = (&'a [Route], &'a Route);
 impl UpstreamOrder {
     fn all(&self) -> RouteSpan<'_> {
         (&self.earlier, &self.last)
+    }
+
+    /// Only the first route, as the last and only one to ask.
+    fn first(&self) -> RouteSpan<'_> {
+        (&[], self.earlier.first().unwrap_or(&self.last))
     }
 
     /// The part of this order a GeoIP check asks for an answer `answered` gave, and whether
@@ -790,7 +795,12 @@ impl Router {
         let matched = match_info
             .as_ref()
             .map(|m| format!("{}:{}", m.match_type, m.matched_value));
-        let asked = self.ask(order.all(), true, request, &log_miss).await;
+        // Only a standard query is safe to send twice. Anything else, such as an UPDATE,
+        // goes to the first upstream alone, with no failover and no GeoIP check: that
+        // upstream may have applied the change, and another must not apply it again.
+        let is_query = request.op_code() == OpCode::Query;
+        let routes = if is_query { order.all() } else { order.first() };
+        let asked = self.ask(routes, true, request, &log_miss).await;
         let mut route_record = describe_route(&asked, rule_index, matched);
         let taken = asked.route;
         let mut response = match asked.outcome {
@@ -804,7 +814,7 @@ impl Router {
             .routes
             .geoip_check
             .as_ref()
-            .filter(|_| match_info.is_none());
+            .filter(|_| is_query && match_info.is_none());
         let described = self.answers_are_read();
         let geoip = (described || check.is_some()).then(|| self.geoip.current());
         let located = match &geoip {
@@ -2011,6 +2021,24 @@ url = "https://c.invalid/dns-query"
     }
 
     #[tokio::test]
+    async fn test_an_update_goes_only_to_the_first_upstream_even_when_it_fails() {
+        let config = order_config(["", "", ""], RULE_A_B);
+        let (router, log, records) = scripted_router(&config, &[("a", Script::Fail)]);
+        let mut update = request(1, "x.rule.test.");
+        update.set_op_code(OpCode::Update);
+
+        let result = router.resolve(&update, [10, 0, 0, 1].into()).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(calls(&log), ["a@direct"]);
+        let route = records.try_recv().unwrap().route.unwrap();
+        assert_eq!(
+            (route.upstream.as_str(), route.passed_over.as_deref()),
+            ("a", None)
+        );
+    }
+
+    #[tokio::test]
     async fn test_servfail_or_refused_fails_over_but_the_last_upstreams_reply_is_returned() {
         for (rcode, reason) in [
             (ResponseCode::ServFail, "ServFail"),
@@ -2140,6 +2168,23 @@ url = "https://c.invalid/dns-query"
     }
 
     #[tokio::test]
+    async fn test_an_update_answered_outside_the_country_is_not_asked_again() {
+        let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"c\"]");
+        let (router, log, records) = scripted_router(&config, &[]);
+        let mut update = request(1, "geo.test.");
+        update.set_op_code(OpCode::Update);
+
+        router.resolve(&update, [10, 0, 0, 1].into()).await.unwrap();
+
+        assert_eq!(calls(&log), ["a@direct"]);
+        let route = records.try_recv().unwrap().route.unwrap();
+        assert_eq!(
+            (route.upstream.as_str(), route.matched.as_deref()),
+            ("a", None)
+        );
+    }
+
+    #[tokio::test]
     async fn test_geoip_check_fails_over_like_any_upstream_order() {
         let config = geoip_check_config(["", "", ""], "\"a\"", "[\"b\", \"c\"]");
         let (router, log, records) = scripted_router(&config, &[("b", Script::Fail)]);
@@ -2187,7 +2232,10 @@ url = "https://c.invalid/dns-query"
 
         assert_eq!(result, Ok(ResponseCode::NoError));
         assert_eq!(calls(&log), ["a@direct", "b@direct"]);
-        assert_eq!((route.upstream.as_str(), route.matched), ("a", None));
+        assert_eq!(
+            (route.upstream.as_str(), route.matched.as_deref()),
+            ("a", None)
+        );
     }
 
     #[tokio::test]
