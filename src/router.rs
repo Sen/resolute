@@ -98,7 +98,12 @@ impl Route {
     /// Attach this route's ECS (the only place ECS is added) and send the query. The
     /// client's DNS Cookie is dropped: it belongs to the client and Resolute, and an
     /// upstream echoing it would put one client's cookie in an answer shared with others.
+    /// A non-standard query, such as an UPDATE, keeps the EDNS options the client sent: a
+    /// TSIG or SIG(0) signature covers them, and its answer is never shared.
     async fn query(&self, mut message: Message) -> Result<Message> {
+        if message.op_code() != OpCode::Query {
+            return self.endpoint.client.query(message).await;
+        }
         if let Some(edns) = message.extensions_mut() {
             edns.options_mut().remove(EdnsCode::Cookie);
         }
@@ -1406,6 +1411,28 @@ upstream = "check"
         assert!(options.get(EdnsCode::Cookie).is_none());
         let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
         assert_eq!(ecs.as_deref(), Some("192.0.2.0"));
+    }
+
+    #[tokio::test]
+    async fn test_an_update_goes_upstream_unchanged_even_on_a_route_with_ecs() {
+        let (routes, _, seen) = compile(CONFIG);
+        let mut update = Message::new();
+        update.set_op_code(OpCode::Update);
+        update.add_query(Query::query(
+            Name::from_ascii("inherit.test.").unwrap(),
+            RecordType::SOA,
+        ));
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(
+            u16::from(EdnsCode::Cookie),
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        ));
+        update.set_edns(edns);
+
+        let (order, _) = routes.select(&normalize_name("inherit.test."));
+        order.last.query(update.clone()).await.unwrap();
+        let (_, sent) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(sent.to_vec().unwrap(), update.to_vec().unwrap());
     }
 
     #[test]
