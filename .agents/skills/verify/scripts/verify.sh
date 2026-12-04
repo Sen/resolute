@@ -11,7 +11,7 @@
 #                              GEOCHECK=1 adds [default.geoip_check]: country CN, upstream cloudflare;
 #                              STALL=1 adds a last rule sending stalled.test to a DoT upstream that accepts
 #                              connections and never replies;
-#                              RATELIMIT=1 gives cloudflare max_qps = 2 with fallback google, and google max_qps = 2;
+#                              RATELIMIT=1 gives cloudflare and google max_qps = 2 and rule #4 the order [cloudflare, google];
 #                              OPTIMISTIC=1 turns on the optimistic cache with short times: every entry is fresh
 #                              for 5s (max_ttl = negative_ttl = 5), stale answers carry TTL 7, max age 10s;
 #                              NOCACHE=1 sets [cache] enabled = false)
@@ -65,10 +65,11 @@ cmd_launch() {
   local port="${PORT:-15353}"
   local google_ecs="120.76.0.0/14"
   [[ "${ECS_LOCAL:-0}" == 1 ]] && google_ecs="local"
-  local cloudflare_limit="" google_limit=""
+  local cloudflare_limit="" google_limit="" rule4_upstream='"cloudflare"'
   if [[ "${RATELIMIT:-0}" == 1 ]]; then
-    cloudflare_limit=$'max_qps = 2\nfallback = "google"'
+    cloudflare_limit="max_qps = 2"
     google_limit="max_qps = 2"
+    rule4_upstream='["cloudflare", "google"]'
   fi
   local cache_enabled=true cache_extra=""
   [[ "${NOCACHE:-0}" == 1 ]] && cache_enabled=false
@@ -150,7 +151,7 @@ upstream = "google"
 
 [[rules]]
 domain_list_file = ["$dir/domains.txt"]
-upstream = "cloudflare"
+upstream = $rule4_upstream
 
 [default]
 upstream = "alidns"
@@ -184,6 +185,11 @@ url = "https://127.0.0.1:1/dns-query"
 [[rules]]
 domain = ["broken.test"]
 upstream = "broken"
+
+# Fails over from the unreachable upstream to cloudflare.
+[[rules]]
+domain = ["failover.test"]
+upstream = ["broken", "cloudflare"]
 EOF
   fi
 
@@ -219,6 +225,11 @@ hostname = "stalled.test"
 [[rules]]
 domain = ["stalled.test"]
 upstream = "stalled"
+
+# Gives up on the tarpit after attempt_timeout_ms and fails over to cloudflare.
+[[rules]]
+domain = ["stalled-failover.test"]
+upstream = ["stalled", "cloudflare"]
 EOF
   fi
 

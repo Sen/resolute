@@ -61,9 +61,10 @@ pub struct RouteRecord {
     pub upstream: String,
     pub proxy: Option<String>,
     pub ecs: Option<String>,
-    /// The upstream the rule chose, when its rate limit sent the query to `upstream` instead
-    pub overflow_from: Option<String>,
-    /// No upstream was asked: every rate limit on `upstream`'s fallback chain was used up
+    /// The upstreams before `upstream` in the order and why each did not answer, as
+    /// `name: reason, ...`; `None` when the first upstream answered
+    pub passed_over: Option<String>,
+    /// No upstream was asked: every rate limit in the order, up to `upstream`, was used up
     pub rate_limited: bool,
 }
 
@@ -209,36 +210,49 @@ fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             answers TEXT NOT NULL,
             error TEXT,
             duration_ms INTEGER NOT NULL,
-            overflow_from TEXT,
+            passed_over TEXT,
             rate_limited INTEGER NOT NULL DEFAULT 0,
             stale INTEGER NOT NULL DEFAULT 0,
             coalesced INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);",
     )?;
-    // A log created before rate limits lacks their columns
-    add_missing_column(&tx, "overflow_from", "TEXT")?;
+    // A log created before rate limits lacks this column
     add_missing_column(&tx, "rate_limited", "INTEGER NOT NULL DEFAULT 0")?;
     // ...and one created before the optimistic cache lacks this one
     add_missing_column(&tx, "stale", "INTEGER NOT NULL DEFAULT 0")?;
     // ...and one created before request coalescing lacks this one
     add_missing_column(&tx, "coalesced", "INTEGER NOT NULL DEFAULT 0")?;
-    tx.commit()
-}
-
-fn add_missing_column(conn: &Connection, name: &str, definition: &str) -> rusqlite::Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT count(*) > 0 FROM pragma_table_info('queries') WHERE name = ?1",
-        [name],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE queries ADD COLUMN {name} {definition}"),
+    // ...and one created before upstream orders recorded an overflow as the upstream the
+    // rule chose, in overflow_from
+    if add_missing_column(&tx, "passed_over", "TEXT")? && column_exists(&tx, "overflow_from")? {
+        tx.execute(
+            "UPDATE queries SET passed_over = overflow_from || ': rate limited'
+             WHERE overflow_from IS NOT NULL",
             [],
         )?;
     }
-    Ok(())
+    tx.commit()
+}
+
+/// Add column `name` when the table lacks it; returns whether it was added.
+fn add_missing_column(conn: &Connection, name: &str, definition: &str) -> rusqlite::Result<bool> {
+    if column_exists(conn, name)? {
+        return Ok(false);
+    }
+    conn.execute(
+        &format!("ALTER TABLE queries ADD COLUMN {name} {definition}"),
+        [],
+    )?;
+    Ok(true)
+}
+
+fn column_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('queries') WHERE name = ?1",
+        [name],
+        |row| row.get(0),
+    )
 }
 
 fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()> {
@@ -246,7 +260,7 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index, matched,
-                upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
+                upstream, proxy, ecs, rcode, answers, error, duration_ms, passed_over,
                 rate_limited, stale, coalesced)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                 ?18)",
@@ -268,7 +282,7 @@ fn insert(conn: &mut Connection, records: &[QueryRecord]) -> rusqlite::Result<()
                 r.answers,
                 r.error,
                 r.duration_ms,
-                route.and_then(|x| x.overflow_from.as_deref()),
+                route.and_then(|x| x.passed_over.as_deref()),
                 route.is_some_and(|x| x.rate_limited),
                 r.stale,
                 r.coalesced,
@@ -448,7 +462,9 @@ pub fn dashboard(conn: &Connection, since_ms: i64) -> Result<Dashboard> {
     )?;
     let rules = collect(
         conn,
-        "SELECT rule_index, max(coalesce(overflow_from, upstream)), count(*) AS n FROM queries
+        "SELECT rule_index,
+            max(coalesce(substr(passed_over, 1, instr(passed_over, ':') - 1), upstream)),
+            count(*) AS n FROM queries
          WHERE time_ms >= ?1 AND upstream IS NOT NULL
          GROUP BY rule_index ORDER BY n DESC, rule_index LIMIT ?2",
         params![since_ms, TOP_N],
@@ -514,7 +530,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
     };
     let sql = format!(
         "SELECT id, time_ms, client, name, query_type, cached, rule_index, matched,
-            upstream, proxy, ecs, rcode, answers, error, duration_ms, overflow_from,
+            upstream, proxy, ecs, rcode, answers, error, duration_ms, passed_over,
             rate_limited, stale, coalesced
          FROM queries
          WHERE id < ?1 AND {status}
@@ -544,7 +560,7 @@ pub fn search(conn: &Connection, query: &LogQuery) -> Result<Vec<LogEntry>> {
                     upstream,
                     proxy: row.get(9)?,
                     ecs: row.get(10)?,
-                    overflow_from: row.get(15)?,
+                    passed_over: row.get(15)?,
                     rate_limited: row.get(16)?,
                 }),
             };
@@ -602,7 +618,7 @@ pub(crate) mod tests {
                 upstream: "alidns".to_string(),
                 proxy: None,
                 ecs: Some("203.0.113.10".to_string()),
-                overflow_from: None,
+                passed_over: None,
                 rate_limited: false,
             }),
             cached: false,
@@ -649,7 +665,7 @@ pub(crate) mod tests {
 
     fn overflowed(mut r: QueryRecord) -> QueryRecord {
         let route = r.route.as_mut().unwrap();
-        route.overflow_from = Some(route.upstream.clone());
+        route.passed_over = Some(format!("{}: rate limited", route.upstream));
         route.upstream = "dnspod".to_string();
         r
     }
@@ -728,7 +744,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schema_adds_rate_limit_stale_and_coalesced_columns_to_a_log_created_before_them() {
+    fn schema_adds_rate_limit_stale_coalesced_and_passed_over_columns_to_a_log_created_before_them()
+    {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE queries (
@@ -751,12 +768,12 @@ pub(crate) mod tests {
         assert_eq!(page(&conn, "", Status::All, None), ["c.cn", "b.cn"]);
         let columns: (Option<String>, bool) = conn
             .query_row(
-                "SELECT overflow_from, rate_limited FROM queries WHERE name = 'a.cn'",
+                "SELECT passed_over, rate_limited FROM queries WHERE name = 'a.cn'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(columns, (Some("alidns".to_string()), true));
+        assert_eq!(columns, (Some("alidns: rate limited".to_string()), true));
         let stale: bool = conn
             .query_row("SELECT stale FROM queries WHERE name = 'b.cn'", [], |row| {
                 row.get(0)
@@ -771,6 +788,43 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(coalesced);
+    }
+
+    #[test]
+    fn schema_keeps_the_overflows_of_a_log_created_before_upstream_orders() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE queries (
+                id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, client TEXT NOT NULL,
+                name TEXT NOT NULL, query_type TEXT NOT NULL, cached INTEGER NOT NULL,
+                rule_index INTEGER, matched TEXT, upstream TEXT, proxy TEXT, ecs TEXT,
+                rcode TEXT NOT NULL, answers TEXT NOT NULL, error TEXT,
+                duration_ms INTEGER NOT NULL, overflow_from TEXT,
+                rate_limited INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0,
+                coalesced INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO queries (time_ms, client, name, query_type, cached, rule_index,
+                upstream, rcode, answers, duration_ms, overflow_from)
+            VALUES (1, '10.0.0.1', 'a.cn', 'A', 0, 1, 'dnspod', 'NoError', '', 5, 'alidns'),
+                (2, '10.0.0.1', 'b.cn', 'A', 0, 1, 'alidns', 'NoError', '', 5, NULL);",
+        )
+        .unwrap();
+        create_schema(&mut conn).unwrap();
+        create_schema(&mut conn).unwrap();
+
+        let passed_over: Vec<Option<String>> = collect(
+            &conn,
+            "SELECT passed_over FROM queries ORDER BY id",
+            params![],
+            |row| row.get(0),
+        )
+        .unwrap();
+        assert_eq!(
+            passed_over,
+            [Some("alidns: rate limited".to_string()), None]
+        );
+        // The dashboard still labels the rule by the upstream it chose
+        assert_eq!(dashboard(&conn, 0).unwrap().rules[0].upstream, "alidns");
     }
 
     #[test]
