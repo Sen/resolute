@@ -151,7 +151,7 @@ url = "socks5://127.0.0.1:1080"
 outbound_ip = "1.2.3.4"  # Proxy egress IP for EDNS
 ```
 
-Put proxy credentials in the URL, such as `socks5://user:password@127.0.0.1:1080`, and percent-encode `@ : / ? # [ ] %` in them (`%40` for `@`). For a DoT upstream, a SOCKS5 user and password must each be 1 to 255 bytes, or startup fails.
+Put proxy credentials in the URL, such as `socks5://user:password@127.0.0.1:1080`, and percent-encode `@ : / ? # [ ] %` in them (`%40` for `@`). A user without a password stops startup, and so does a SOCKS5 user or password outside 1 to 255 bytes.
 
 ### Routing Rules
 

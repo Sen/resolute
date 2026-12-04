@@ -358,20 +358,37 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Parse proxy URL and return type and address
+    /// Parse proxy URL and return type and address. Credentials are checked here, at
+    /// startup, rather than on every connection: a SOCKS5 proxy's against its login rules
+    /// (RFC 1929), which reqwest's and DoT's SOCKS5 clients both enforce, and any proxy's
+    /// for a user without a password, which an HTTP proxy would drop without a word.
     pub fn parse_url(&self) -> Result<ProxyType> {
-        if let Some(addr) = self.url.strip_prefix("http://") {
-            Ok(ProxyType::Http(addr.to_string()))
+        let proxy = if let Some(addr) = self.url.strip_prefix("http://") {
+            ProxyType::Http(addr.to_string())
         } else if let Some(addr) = self.url.strip_prefix("https://") {
-            Ok(ProxyType::Https(addr.to_string()))
+            ProxyType::Https(addr.to_string())
         } else if let Some(addr) = self.url.strip_prefix("socks5://") {
-            Ok(ProxyType::Socks5(addr.to_string()))
+            ProxyType::Socks5(addr.to_string())
         } else {
             anyhow::bail!(
                 "Invalid proxy URL '{}'. Must start with http://, https://, or socks5://",
                 redact_proxy_url(&self.url)
             )
+        };
+        if let ProxyType::Socks5(_) = proxy {
+            Socks5Proxy::parse(&self.url).with_context(|| {
+                format!("Invalid SOCKS5 proxy URL '{}'", redact_proxy_url(&self.url))
+            })?;
+        } else if let Ok(url) = reqwest::Url::parse(&self.url)
+            && !url.username().is_empty()
+            && url.password().is_none()
+        {
+            anyhow::bail!(
+                "Proxy URL '{}' has a user without a password; write it as user:password@",
+                redact_proxy_url(&self.url)
+            );
         }
+        Ok(proxy)
     }
 }
 
@@ -814,7 +831,7 @@ impl Config {
         Ok(())
     }
 
-    /// Check that every DoT upstream in `order` goes through no proxy or a valid SOCKS5 one, with
+    /// Check that no DoT upstream in `order` goes through a proxy other than SOCKS5, with
     /// `proxy_override` (a rule's or [default]'s) in place of the upstream's own. The proxy
     /// and upstream names are known to exist.
     fn validate_dot_proxies(
@@ -831,8 +848,7 @@ impl Config {
             if !matches!(upstream, UpstreamConfig::Dot { .. }) {
                 continue;
             }
-            let proxy = &self.proxies[proxy_name];
-            if !matches!(proxy.parse_url()?, ProxyType::Socks5(_)) {
+            if !matches!(self.proxies[proxy_name].parse_url()?, ProxyType::Socks5(_)) {
                 anyhow::bail!(
                     "{}: DoT upstream '{}' cannot use proxy '{}': DoT supports only socks5:// proxies",
                     owner,
@@ -840,12 +856,6 @@ impl Config {
                     proxy_name
                 );
             }
-            Socks5Proxy::parse(&proxy.url).with_context(|| {
-                format!(
-                    "{}: DoT upstream '{}' cannot use proxy '{}'",
-                    owner, name, proxy_name
-                )
-            })?;
         }
         Ok(())
     }
@@ -1230,22 +1240,6 @@ upstream = "alidns"
                 }
             }
         }
-        // A SOCKS5 proxy a DoT upstream cannot log in to
-        let err = format!(
-            "{:#}",
-            Config::parse(&format!(
-                "{}[default]\nupstream = \"dot\"\nproxy = \"sock\"\n",
-                base.replace("socks5://127", "socks5://alice@127")
-            ))
-            .unwrap_err()
-        );
-        assert!(
-            err.contains(
-                "[default]: DoT upstream 'dot' cannot use proxy 'sock': a user without a password"
-            ),
-            "{err}"
-        );
-
         // The upstream's own proxy, used where nothing overrides it
         let own = base.replace("hostname = ", "proxy = \"web\"\nhostname = ");
         let err = Config::parse(&format!(
@@ -1258,6 +1252,35 @@ upstream = "alidns"
             err.contains("[default.geoip_check]: DoT upstream 'dot'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_proxy_url_with_credentials_a_proxy_would_refuse_is_rejected() {
+        for (url, refused) in [
+            ("http://alice@127.0.0.1:8080", true),
+            ("socks5://alice@127.0.0.1:1080", true),
+            ("socks5://:pw@127.0.0.1:1080", true),
+            (
+                format!("socks5://{}:pw@127.0.0.1:1080", "a".repeat(256)).as_str(),
+                true,
+            ),
+            ("ftp://alice@127.0.0.1:21", true),
+            ("socks5://alice:s3cret@127.0.0.1:1080", false),
+            ("http://127.0.0.1:8080", false),
+        ] {
+            let proxy = ProxyConfig {
+                url: url.to_string(),
+                outbound_ip: "192.0.2.1".parse().unwrap(),
+                description: None,
+            };
+            let result = proxy.parse_url();
+            assert_eq!(result.is_err(), refused, "{url}: {result:?}");
+            // A wrong scheme is the error, not the missing password
+            if url.starts_with("ftp") {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("Must start with"), "{err}");
+            }
+        }
     }
 
     #[test]
