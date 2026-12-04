@@ -427,7 +427,7 @@ impl From<LogEntry> for Row {
     fn from(entry: LogEntry) -> Self {
         let r = entry.record;
         let failed = r.rcode == "ServFail";
-        let (route, upstream, ecs) = match r.route {
+        let (route, upstream, ecs) = match r.route.map(Arc::unwrap_or_clone) {
             None => (None, None, None),
             Some(route) => (
                 Some(match (route.rule_index, route.matched) {
@@ -793,6 +793,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(log.matches(">Coalesced</span>").count(), 1, "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_cache_hit_shows_the_route_of_the_answer_it_gave() {
+        let hit = QueryRecord {
+            cached: true,
+            stale: true,
+            ..record("a.cn", "10.0.0.2", now_ms())
+        };
+        let (base, _dir) = start(vec![hit], None).await;
+
+        let log = reqwest::get(format!("{base}/log"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            log.contains(">Stale cache</span> rule#1 domain_suffix:cn"),
+            "{log}"
+        );
+        assert!(
+            log.contains("alidns via direct · ECS 203.0.113.10"),
+            "{log}"
+        );
     }
 
     #[tokio::test]

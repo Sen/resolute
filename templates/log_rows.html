@@ -9,16 +9,8 @@
     <div class="text-xs text-slate-400">{{ row.query_type }}</div>
   </td>
   <td class="px-3 py-2">
-    {% if let Some(route) = row.route %}
-    <div>{{ route }}{% if row.coalesced %} <span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300" title="Waited for an identical query already sent upstream and shared its answer">Coalesced</span>{% endif %}</div>
-    <div class="text-xs text-slate-400">{% if let Some(upstream) = row.upstream %}{{ upstream }}{% endif %}{% if let Some(ecs) = row.ecs %} · ECS {{ ecs }}{% endif %}</div>
-    {% else if row.stale %}
-    <span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300" title="Answered from an expired cache entry while it was refreshed">Stale cache</span>
-    {% else if row.cached %}
-    <span class="rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">Cache</span>{% if row.coalesced %} <span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300" title="Waited for an identical query already sent upstream and shared its answer">Coalesced</span>{% endif %}
-    {% else if row.coalesced %}
-    <span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300" title="Waited for an identical query already sent upstream and shared its answer">Coalesced</span>
-    {% endif %}
+    <div>{% if row.stale %}<span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300" title="Answered from an expired cache entry while it was refreshed">Stale cache</span> {% else if row.cached %}<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">Cache</span> {% endif %}{% if let Some(route) = row.route %}{{ route }} {% endif %}{% if row.coalesced %}<span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-900/50 dark:text-sky-300" title="Waited for an identical query already sent upstream and shared its answer">Coalesced</span>{% endif %}</div>
+    {% if let Some(upstream) = row.upstream %}<div class="text-xs text-slate-400">{{ upstream }}{% if let Some(ecs) = row.ecs %} · ECS {{ ecs }}{% endif %}</div>{% endif %}
   </td>
   <td class="px-3 py-2">
     <div class="break-all {% if row.failed %}text-red-600 dark:text-red-400{% endif %}">{{ row.result }}</div>

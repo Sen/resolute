@@ -24,7 +24,7 @@ The address a query came from, with an IPv4-mapped IPv6 address read as plain IP
 _Avoid_: device, source
 
 **Query record**:
-What Resolute keeps about one answered query: who asked, what was asked, how it was routed or whether the cache answered, the reply, and how long it took.
+What Resolute keeps about one answered query: who asked, what was asked, how it was routed, whether the cache answered, the reply, and how long it took. When the cache answered, the route is the one the cached answer was fetched by.
 _Avoid_: query log entry, stat
 
 **Query log**:
