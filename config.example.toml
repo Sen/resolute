@@ -31,7 +31,10 @@ url = "https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mm
 # Cache directory for downloaded database (default: ~/.cache/resolute)
 # cache_dir = "/var/cache/resolute"
 
-# Auto-update interval in hours (0 = disabled, default: 24)
+# Auto-update interval in hours (0 = disabled, default: 24). While running, Resolute
+# downloads the database again whenever the cached file is this old and switches to it
+# without a restart. A failed download keeps the current database. A local `path` is
+# read only at startup.
 update_interval_hours = 24
 
 # ============================================================================

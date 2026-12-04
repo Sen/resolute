@@ -72,6 +72,8 @@ async fn main() -> Result<()> {
     let geoip = GeoIpLookup::from_config(&config.geoip, geoip_proxy)
         .await
         .context("Failed to initialize GeoIP database")?;
+    let geoip = Arc::new(geoip);
+    geoip.spawn_updates(&config.geoip, geoip_proxy);
 
     // Open the query log and bind the web page before serving DNS, so a bad [web]
     // section stops startup instead of failing silently later.

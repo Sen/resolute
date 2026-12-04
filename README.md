@@ -74,6 +74,8 @@ enabled = true
 max_entries = 10000
 ```
 
+A GeoIP database downloaded from `url` stays up to date while Resolute runs. Whenever the cached file is `update_interval_hours` old, Resolute downloads it again, checks it, and switches to it without a restart; queries in progress finish with the old one. While running, a failed or broken download keeps the current database and the cached file, logs a warning, and is tried again one interval later. `update_interval_hours = 0` turns updates off. A local `path` is read once at startup.
+
 ### Upstream DNS
 
 ```toml

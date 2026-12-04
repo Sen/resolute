@@ -134,7 +134,8 @@ pub struct GeoIpConfig {
     pub proxy: Option<String>,
     /// Directory to cache downloaded mmdb file (default: ~/.cache/resolute)
     pub cache_dir: Option<String>,
-    /// Auto-update interval in hours (0 = disabled, default: 24)
+    /// How old the downloaded database may get before it is downloaded again, at startup
+    /// and while running (0 = disabled, default: 24)
     #[serde(default = "default_update_interval")]
     pub update_interval_hours: u64,
 }

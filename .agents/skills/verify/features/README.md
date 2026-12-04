@@ -33,3 +33,4 @@ Each feature file has an H1 title and one paragraph. It then has exactly these H
 - [EDNS Client Subnet](./edns-client-subnet.md) covers the configured client subnet that is sent to an upstream.
 - [Upstreams](./upstreams.md) covers DoH direct, DoT, and proxied upstreams.
 - [Web dashboard and query log](./web.md) covers recording queries, the dashboard, the query log page, Basic Auth, and startup checks.
+- [GeoIP update](./geoip-update.md) covers downloading a newer GeoIP database while running, switching to it, and keeping the current one when a download is broken.
