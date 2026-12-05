@@ -35,6 +35,7 @@ regex = "1"
 axum = "0.8.9"
 askama = "0.16.1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+memory-stats = "1"
 
 # jemalloc for better memory performance (Linux/macOS only)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

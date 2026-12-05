@@ -60,6 +60,11 @@ impl GeoIpLookup {
         anyhow::bail!("No GeoIP source configured (neither path nor url)")
     }
 
+    /// The size in bytes of the database in use now, which it holds in memory.
+    pub fn database_bytes(&self) -> u64 {
+        self.current().bytes
+    }
+
     /// The database a lookup should use now.
     pub fn current(&self) -> Arc<GeoIpDatabase> {
         let database = self.database.read().unwrap_or_else(PoisonError::into_inner);
@@ -113,23 +118,29 @@ impl GeoIpLookup {
 /// One loaded MaxMind database.
 pub struct GeoIpDatabase {
     reader: Reader<Vec<u8>>,
+    /// The length of the buffer `reader` holds, which maxminddb does not expose
+    bytes: u64,
 }
 
 impl GeoIpDatabase {
     fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let reader = Reader::open_readfile(path)
+        let data =
+            fs::read(path).with_context(|| format!("Failed to open mmdb file: {:?}", path))?;
+        let bytes = data.len() as u64;
+        let reader = Reader::from_source(data)
             .with_context(|| format!("Failed to open mmdb file: {:?}", path))?;
         debug!("Loaded GeoIP database: {:?}", path);
-        Ok(Self { reader })
+        Ok(Self { reader, bytes })
     }
 
     /// Parse downloaded bytes and check the whole database, so a broken download is
     /// rejected before anything uses it.
     fn verified(data: Vec<u8>) -> Result<Self> {
+        let bytes = data.len() as u64;
         let reader = Reader::from_source(data).context("Not a MaxMind database")?;
         reader.verify().context("The MaxMind database is corrupt")?;
-        Ok(Self { reader })
+        Ok(Self { reader, bytes })
     }
 
     /// Look up the country code for an IP address. Only `country.iso_code` is decoded, and

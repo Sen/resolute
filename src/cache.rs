@@ -61,6 +61,46 @@ struct CachedResponse {
     keep_secs: u64,
 }
 
+/// What an entry costs beyond the sizes `entry_bytes` adds up: moka's bookkeeping (its
+/// hash table slot, order queue and timer nodes) and the allocator's rounding. Calibrated
+/// against a measured run: 10,000 cached names with two A records each raised the release
+/// build's RSS by about 12.1 MB (1,270 bytes per entry) more than with the cache off,
+/// while the other terms came to about 1,195 bytes per entry.
+const MOKA_ENTRY_OVERHEAD: usize = 80;
+
+/// Bytes of an `Arc`'s two reference counts, stored next to its value.
+const ARC_COUNTS: usize = 2 * size_of::<usize>();
+
+/// An estimate of the heap one cache entry holds: the key and its name, the response with
+/// its records and questions (names short enough to stay inline), the logged answers, the
+/// route with its strings, and moka's own bookkeeping.
+fn entry_bytes(key: &CacheKey, value: &CachedResponse) -> u64 {
+    let response = &value.response;
+    let records = size_of_val(response.answers())
+        + size_of_val(response.name_servers())
+        + size_of_val(response.additionals());
+    let route = &*value.route;
+    let route_strings = route.upstream.len()
+        + [&route.matched, &route.proxy, &route.ecs, &route.passed_over]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>();
+    let bytes = size_of::<CacheKey>()
+        + key.name.capacity()
+        + ARC_COUNTS
+        + size_of::<CachedResponse>()
+        + records
+        + size_of_val(response.queries())
+        + ARC_COUNTS
+        + value.answers.len()
+        + ARC_COUNTS
+        + size_of::<RouteRecord>()
+        + route_strings
+        + MOKA_ENTRY_OVERHEAD;
+    bytes as u64
+}
+
 /// Custom expiry policy that uses per-entry TTL
 struct DnsExpiry;
 
@@ -362,6 +402,15 @@ impl DnsCache {
         })
     }
 
+    /// The number of entries and their estimated size in bytes (see `entry_bytes`).
+    pub fn memory(&self) -> (u64, u64) {
+        self.cache
+            .iter()
+            .fold((0, 0), |(entries, bytes), (key, value)| {
+                (entries + 1, bytes + entry_bytes(&key, &value))
+            })
+    }
+
     /// Get cache statistics
     #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
@@ -539,6 +588,28 @@ mod tests {
             ));
         }
         response
+    }
+
+    #[tokio::test]
+    async fn memory_counts_entries_and_grows_with_them() {
+        let cache = DnsCache::new(config());
+        assert_eq!(cache.memory(), (0, 0));
+
+        let mut sizes = Vec::new();
+        for (id, name) in [(1, "a.example."), (2, "b.example.")] {
+            let request = request(id, name, RecordType::A);
+            store(
+                &cache,
+                &request,
+                &response(&request, ResponseCode::NoError, Some(300)),
+            )
+            .await;
+            sizes.push(cache.memory());
+        }
+        assert_eq!(sizes[0].0, 1);
+        assert_eq!(sizes[1].0, 2);
+        assert!(sizes[0].1 > 0);
+        assert!(sizes[1].1 > sizes[0].1);
     }
 
     #[tokio::test]

@@ -78,7 +78,8 @@ async fn main() -> Result<()> {
 
     // Open the query log and bind the web page before serving DNS, so a bad [web]
     // section stops startup instead of failing silently later.
-    let query_log = match &config.web {
+    let web = config.web.clone();
+    let (query_log, web_page) = match &web {
         Some(web) => {
             let db_path = web.db_file();
             let query_log = QueryLog::start(&db_path, web.retention_days)
@@ -88,10 +89,10 @@ async fn main() -> Result<()> {
                 .with_context(|| {
                     format!("Failed to listen for the web dashboard on {}", web.listen)
                 })?;
-            web::spawn(listener, QueryLogReader::new(db_path), web.credentials());
-            Some(query_log)
+            let reader = QueryLogReader::new(db_path);
+            (Some(query_log), Some((listener, reader)))
         }
-        None => None,
+        None => (None, None),
     };
 
     // Initialize router (loads domain lists)
@@ -100,6 +101,10 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to initialize router")?;
     let router = Arc::new(router);
+    // The web page starts only now, since its dashboard asks the router for memory use
+    if let (Some(web), Some((listener, reader))) = (&web, web_page) {
+        web::spawn(listener, reader, router.clone(), web.credentials());
+    }
 
     // Start DNS server
     let server = Arc::new(DnsServer::new(listen_addrs, router));

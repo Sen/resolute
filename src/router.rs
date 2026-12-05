@@ -1100,6 +1100,16 @@ impl Router {
         self.cache.stats()
     }
 
+    /// The DNS cache's entry count and estimated bytes (see `DnsCache::memory`).
+    pub fn cache_memory(&self) -> (u64, u64) {
+        self.cache.memory()
+    }
+
+    /// The size of the GeoIP database in use, which is held in memory.
+    pub fn geoip_bytes(&self) -> u64 {
+        self.geoip.database_bytes()
+    }
+
     /// Whether anything reads the description of an answer: the routing log line (and a
     /// cache hit's, which reuses it) or the query log. Without a reader it is left empty.
     fn answers_are_read(&self) -> bool {

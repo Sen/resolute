@@ -15,7 +15,7 @@ A DNS proxy with DoH/DoT support, EDNS Client Subnet, and a GeoIP check on answe
 - **Domain Rules** - Support for v2fly/domain-list-community
 - **Proxy Support** - HTTP/HTTPS/SOCKS5 proxy for DNS forwarding (DoT: SOCKS5 only; a route that would send a DoT upstream through any other proxy stops startup)
 - **DNS Caching** - Reduce latency and upstream load, optionally answering from expired entries while refreshing them
-- **Web Dashboard** - Query counts, cache hit and failure rates, top domains and clients, upstream times, and a searchable query log
+- **Web Dashboard** - Query counts, cache hit and failure rates, top domains and clients, upstream times, memory use, and a searchable query log
 - **Cross-platform** - Linux, macOS, Windows
 
 ## Installation
@@ -226,6 +226,8 @@ retention_days = 7            # 1-90, default 7
 
 Without a `[web]` section the dashboard is off and no database is created. With it, every answered query is kept in a SQLite query log for `retention_days`. Open `http://127.0.0.1:8053/` for the dashboard (last 24 hours or 7 days) and `/log` for the query log, which you can search by domain or client and filter to cache hits or failures. Times show in your browser's time zone.
 
+The dashboard also shows the process's memory at the moment you load it: resident memory (RSS), the DNS cache, the GeoIP database, and everything else. The cache figure is an estimate added up from the entries' sizes, not a measurement. Reload the page to see whether memory keeps growing; no history is kept.
+
 The query log records which sites every device on your network visits. To open the page from another device, set `listen` to a LAN address such as `0.0.0.0:8053`, and set `username` and `password`. Basic Auth sends the password unencrypted over plain HTTP, so use it only on a network you trust.
 
 Recording never slows DNS down: if the disk falls behind, records are dropped and a warning is logged at most once a minute. Startup fails if the database cannot be opened or the address is in use.
@@ -285,7 +287,7 @@ Recording never slows DNS down: if the disk falls behind, records are dropped an
 | `geoip` | MaxMind GeoIP lookup |
 | `edns` | EDNS Client Subnet handling |
 | `query_log` | SQLite query log: batched background writes, retention cleanup, dashboard and search queries |
-| `web` | Dashboard and query log pages (axum, askama, htmx) |
+| `web` | Dashboard (with a memory snapshot) and query log pages (axum, askama, htmx) |
 
 ### Tech Stack
 

@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 use crate::query_log::{
     self, Dashboard, HOUR_MS, LogEntry, LogQuery, QueryLogReader, Ranked, Status, now_ms,
 };
+use crate::router::Router;
 
 /// Records per query log page.
 const PAGE_SIZE: u32 = 100;
@@ -25,12 +26,19 @@ const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
 
 struct AppState {
     reader: QueryLogReader,
+    /// Asked for the cache and GeoIP sizes on the dashboard
+    router: Arc<Router>,
     /// The whole `Authorization` header value a request must carry, when Basic Auth is on
     expected_authorization: Option<String>,
 }
 
 /// Serve the pages on `listener` in the background until the process exits.
-pub fn spawn(listener: TcpListener, reader: QueryLogReader, credentials: Option<(&str, &str)>) {
+pub fn spawn(
+    listener: TcpListener,
+    reader: QueryLogReader,
+    router: Arc<Router>,
+    credentials: Option<(&str, &str)>,
+) {
     let login = if credentials.is_some() {
         "Basic Auth"
     } else {
@@ -40,7 +48,7 @@ pub fn spawn(listener: TcpListener, reader: QueryLogReader, credentials: Option<
         Ok(addr) => info!("Web dashboard listening on http://{} ({})", addr, login),
         Err(e) => warn!("Web dashboard address unknown: {}", e),
     }
-    let app = app(reader, credentials);
+    let app = app(reader, router, credentials);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             error!("Web dashboard stopped: {}", e);
@@ -48,9 +56,14 @@ pub fn spawn(listener: TcpListener, reader: QueryLogReader, credentials: Option<
     });
 }
 
-fn app(reader: QueryLogReader, credentials: Option<(&str, &str)>) -> axum::Router {
+fn app(
+    reader: QueryLogReader,
+    router: Arc<Router>,
+    credentials: Option<(&str, &str)>,
+) -> axum::Router {
     let state = Arc::new(AppState {
         reader,
+        router,
         expected_authorization: credentials.map(|(user, password)| {
             let token =
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
@@ -183,6 +196,7 @@ struct DashboardPage {
     range: Range,
     d: Dashboard,
     chart: Chart,
+    memory: MemoryUse,
 }
 
 impl DashboardPage {
@@ -195,6 +209,33 @@ impl DashboardPage {
             ("Coalesced rate", self.percent(self.d.coalesced)),
             ("Failure rate", self.percent(self.d.failed)),
             ("Avg upstream time", self.avg_upstream()),
+        ]
+    }
+
+    /// The memory cards: (label, value, sub-line)
+    fn memory_cards(&self) -> [(&'static str, String, Option<String>); 4] {
+        let m = &self.memory;
+        // 0 when the platform cannot tell the process's resident memory
+        let resident = |bytes: u64| {
+            if m.resident == 0 {
+                "–".to_string()
+            } else {
+                megabytes(bytes)
+            }
+        };
+        [
+            ("Resident memory", resident(m.resident), None),
+            (
+                "DNS cache ≈",
+                megabytes(m.cache_bytes),
+                Some(format!("{} entries", m.cache_entries)),
+            ),
+            ("GeoIP database", megabytes(m.geoip), None),
+            (
+                "Other",
+                resident(m.resident.saturating_sub(m.cache_bytes + m.geoip)),
+                None,
+            ),
         ]
     }
 
@@ -252,10 +293,43 @@ async fn dashboard_page(
     match read(&state, move |conn| query_log::dashboard(conn, first_hour)).await {
         Ok(d) => {
             let chart = Chart::new(&d, first_hour, range);
-            render(DashboardPage { range, d, chart })
+            let memory = MemoryUse::now(&state.router);
+            render(DashboardPage {
+                range,
+                d,
+                chart,
+                memory,
+            })
         }
         Err(e) => read_failed(&e),
     }
+}
+
+/// What the process holds in memory, in bytes, when the dashboard is opened.
+struct MemoryUse {
+    /// The process's resident memory (RSS), or 0 when the platform cannot tell
+    resident: u64,
+    cache_entries: u64,
+    /// An estimate: see `DnsCache::memory`
+    cache_bytes: u64,
+    geoip: u64,
+}
+
+impl MemoryUse {
+    fn now(router: &Router) -> Self {
+        let (cache_entries, cache_bytes) = router.cache_memory();
+        Self {
+            resident: memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64),
+            cache_entries,
+            cache_bytes,
+            geoip: router.geoip_bytes(),
+        }
+    }
+}
+
+/// `bytes` in MB (2^20 bytes) with one decimal, such as `37.4 MB`.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// The hourly chart, drawn as SVG polylines in a 1000 x 200 box.
@@ -642,9 +716,32 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = app(reader, credentials);
+        let app = app(reader, router().await, credentials);
         tokio::spawn(async move { axum::serve(listener, app).await });
         (base, TempDir(dir))
+    }
+
+    /// A router with an empty cache and an empty GeoIP database, which asks no upstream.
+    async fn router() -> Arc<Router> {
+        let config = crate::config::Config::parse(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[upstreams.up]
+type = "doh"
+url = "https://upstream.invalid/dns-query"
+
+[default]
+upstream = "up"
+"#,
+        )
+        .unwrap();
+        let geoip = Arc::new(crate::geoip::GeoIpLookup::empty());
+        Arc::new(Router::from_config(config, geoip, None).await.unwrap())
     }
 
     /// Deletes a test's database directory when the test ends.
@@ -761,6 +858,28 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("rule#1"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn dashboard_shows_memory_use() {
+        let (base, _dir) = start(vec![], None).await;
+        let html = reqwest::get(format!("{base}/"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for label in ["Resident memory", "DNS cache ≈", "GeoIP database", "Other"] {
+            assert!(html.contains(label), "{label}: {html}");
+        }
+        assert!(html.contains("0.0 MB"), "{html}");
+        assert!(html.contains("0 entries"), "{html}");
+    }
+
+    #[test]
+    fn megabytes_has_one_decimal() {
+        assert_eq!(megabytes(0), "0.0 MB");
+        assert_eq!(megabytes(39_216_742), "37.4 MB");
     }
 
     #[tokio::test]
