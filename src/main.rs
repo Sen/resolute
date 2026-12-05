@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{Level, info};
+use tracing::{Level, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
 
     // Initialize logging. Held to the end of main, so the lines logged before an early
-    // error return are written out before the error is printed.
+    // error return, or before a signal stops the server, are written out.
     let _flush_log = init_logging(&config.server.log_level)?;
 
     info!("Starting Resolute DNS proxy");
@@ -105,9 +105,56 @@ async fn main() -> Result<()> {
     let server = Arc::new(DnsServer::new(listen_addrs, router));
     info!("DNS server starting...");
 
-    server.run().await?;
+    // Signals are taken over only now: during startup, which parses domain lists without
+    // yielding, a caught signal would wait for the parse to end.
+    tokio::select! {
+        result = server.run() => result?,
+        signal = shutdown_signal() => {
+            info!("Received {}, shutting down", signal);
+            spawn_shutdown_deadline();
+        }
+    }
 
     Ok(())
+}
+
+/// Wait for Ctrl-C, or on Unix for SIGTERM too (what `kill` and service managers send),
+/// and return its name. Stopping on one returns from `main`, which writes out the log.
+/// When they cannot be listened for, it never returns, and a signal ends the process as
+/// it would have without it.
+async fn shutdown_signal() -> &'static str {
+    let signal = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate())?;
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result.map(|()| "Ctrl-C"),
+                _ = terminate.recv() => Ok("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.map(|()| "Ctrl-C")
+        }
+    };
+    match signal.await {
+        Ok(name) => name,
+        Err(e) => {
+            warn!("Cannot listen for shutdown signals: {}", e);
+            std::future::pending().await
+        }
+    }
+}
+
+/// End the process if shutting down takes longer than 5 seconds. Once a signal is caught,
+/// another no longer ends it, and writing the log out can block on a stalled stdout. It
+/// exits without a word: stderr may be the same stalled pipe.
+fn spawn_shutdown_deadline() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::process::exit(1);
+    });
 }
 
 /// Initialize logging with the specified level, buffered by `LogWriter`

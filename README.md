@@ -44,6 +44,10 @@ cargo build --release
 ./resolute --help
 ```
 
+Once serving, Ctrl-C or (on Unix) SIGTERM stops Resolute after writing out the log lines still buffered. A second signal does not hurry it; if stopping takes more than 5 seconds, such as on a stalled stdout pipe, it exits with status 1.
+
+A reply over UDP is at most 8 KiB, whatever buffer size the client advertises, as macOS sends no larger datagram by default; a larger one is truncated, and the client asks again over TCP.
+
 ## Configuration
 
 Copy `config.example.toml` to `config.toml` and customize:
