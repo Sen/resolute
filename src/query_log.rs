@@ -6,11 +6,11 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
@@ -18,6 +18,8 @@ use tracing::{info, warn};
 const QUEUE_CAPACITY: usize = 10_000;
 /// Most records written in one transaction.
 const MAX_BATCH: usize = 1_000;
+/// Capacity to shrink back to once a burst past `MAX_BATCH` finishes draining.
+const SHRINK_CAPACITY: usize = 256;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 const DROP_REPORT_INTERVAL_SECS: u64 = 60;
 pub const HOUR_MS: i64 = 3_600_000;
@@ -53,7 +55,7 @@ pub struct QueryRecord {
 }
 
 /// The routing decision for a query that went to an upstream.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RouteRecord {
     /// 1-based rule number; `None` for the default route
     pub rule_index: Option<u32>,
@@ -79,8 +81,193 @@ pub fn now_ms() -> i64 {
 /// Handle for adding records to the query log. Cheap to clone.
 #[derive(Clone)]
 pub struct QueryLog {
-    sender: SyncSender<QueryRecord>,
+    sender: RecordSender,
     drops: Arc<DropReporter>,
+}
+
+#[derive(Clone)]
+enum RecordSender {
+    Queue(QueueSender),
+    #[cfg(test)]
+    Channel(std::sync::mpsc::Sender<QueryRecord>),
+}
+
+impl RecordSender {
+    fn try_send(&self, record: QueryRecord) -> Result<(), SendError> {
+        match self {
+            Self::Queue(sender) => sender.try_send(record),
+            #[cfg(test)]
+            Self::Channel(sender) => sender.send(record).map_err(|_| SendError::Disconnected),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SendError {
+    Full,
+    Disconnected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainStatus {
+    Batch { queue_empty: bool },
+    Timeout,
+    Disconnected,
+}
+
+struct QueueState {
+    items: VecDeque<QueryRecord>,
+    senders: usize,
+    receiver_alive: bool,
+}
+
+/// Dynamic bounded queue backed by a `VecDeque` so an idle query log allocates no slots.
+struct BoundedQueue {
+    capacity: usize,
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+struct QueueSender {
+    inner: Arc<BoundedQueue>,
+}
+
+struct QueueReceiver {
+    inner: Arc<BoundedQueue>,
+}
+
+fn bounded_queue(capacity: usize) -> (QueueSender, QueueReceiver) {
+    let inner = Arc::new(BoundedQueue {
+        capacity,
+        state: Mutex::new(QueueState {
+            items: VecDeque::new(),
+            senders: 1,
+            receiver_alive: true,
+        }),
+        ready: Condvar::new(),
+    });
+    (
+        QueueSender {
+            inner: inner.clone(),
+        },
+        QueueReceiver { inner },
+    )
+}
+
+impl Clone for QueueSender {
+    fn clone(&self) -> Self {
+        lock(&self.inner.state).senders += 1;
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl Drop for QueueSender {
+    fn drop(&mut self) {
+        let closed = {
+            let mut state = lock(&self.inner.state);
+            state.senders -= 1;
+            state.senders == 0
+        };
+        if closed {
+            self.inner.ready.notify_one();
+        }
+    }
+}
+
+impl Drop for QueueReceiver {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        state.receiver_alive = false;
+        state.items.clear();
+        state.items.shrink_to_fit();
+    }
+}
+
+impl QueueSender {
+    fn try_send(&self, record: QueryRecord) -> Result<(), SendError> {
+        let was_empty = {
+            let mut state = lock(&self.inner.state);
+            if !state.receiver_alive {
+                return Err(SendError::Disconnected);
+            }
+            if state.items.len() >= self.inner.capacity {
+                return Err(SendError::Full);
+            }
+            let was_empty = state.items.is_empty();
+            state.items.push_back(record);
+            was_empty
+        };
+        if was_empty {
+            self.inner.ready.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl QueueReceiver {
+    fn drain_batch(
+        &self,
+        batch: &mut Vec<QueryRecord>,
+        max_batch: usize,
+        timeout: Duration,
+    ) -> DrainStatus {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = lock(&self.inner.state);
+        while state.items.is_empty() && state.senders > 0 {
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return DrainStatus::Timeout;
+                    }
+                    let (guard, result) = wait_timeout(&self.inner.ready, state, remaining);
+                    state = guard;
+                    if result.timed_out() && state.items.is_empty() && state.senders > 0 {
+                        return DrainStatus::Timeout;
+                    }
+                }
+                None => {
+                    state = wait(&self.inner.ready, state);
+                }
+            }
+        }
+        if state.items.is_empty() {
+            return DrainStatus::Disconnected;
+        }
+        let take = state.items.len().min(max_batch);
+        batch.extend(state.items.drain(..take));
+        let queue_empty = state.items.is_empty();
+        if queue_empty && state.items.capacity() > MAX_BATCH {
+            state.items.shrink_to(SHRINK_CAPACITY);
+        }
+        DrainStatus::Batch { queue_empty }
+    }
+
+    #[cfg(test)]
+    fn allocated_capacity(&self) -> usize {
+        lock(&self.inner.state).items.capacity()
+    }
+}
+
+/// A poisoned lock only means another thread panicked; keep serving queries without panicking.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_timeout<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
+    condvar
+        .wait_timeout(guard, dur)
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 impl QueryLog {
@@ -99,30 +286,39 @@ impl QueryLog {
             path, retention_days, removed
         );
 
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (sender, receiver) = bounded_queue(QUEUE_CAPACITY);
         let drops = Arc::new(DropReporter::default());
         let writer_drops = drops.clone();
         std::thread::Builder::new()
             .name("query-log".to_string())
             .spawn(move || run_writer(conn, &receiver, retention_ms, &writer_drops))
             .context("Failed to start the query log writer")?;
-        Ok(Self { sender, drops })
+        Ok(Self {
+            sender: RecordSender::Queue(sender),
+            drops,
+        })
     }
 
     /// A log whose records arrive on the returned receiver instead of a database.
     #[cfg(test)]
-    pub(crate) fn channel() -> (Self, Receiver<QueryRecord>) {
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    pub(crate) fn channel() -> (Self, std::sync::mpsc::Receiver<QueryRecord>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
         let drops = Arc::default();
-        (Self { sender, drops }, receiver)
+        (
+            Self {
+                sender: RecordSender::Channel(sender),
+                drops,
+            },
+            receiver,
+        )
     }
 
     /// Queue a record for writing; drops it when the writer is behind.
     pub fn record(&self, record: QueryRecord) {
         match self.sender.try_send(record) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => self.drops.add(1, "queue full"),
-            Err(TrySendError::Disconnected(_)) => self.drops.add(1, "writer stopped"),
+            Err(SendError::Full) => self.drops.add(1, "queue full"),
+            Err(SendError::Disconnected) => self.drops.add(1, "writer stopped"),
         }
     }
 }
@@ -153,11 +349,12 @@ impl DropReporter {
 
 fn run_writer(
     mut conn: Connection,
-    receiver: &Receiver<QueryRecord>,
+    receiver: &QueueReceiver,
     retention_ms: i64,
     drops: &DropReporter,
 ) {
     let mut next_prune = Instant::now() + PRUNE_INTERVAL;
+    let mut batch = Vec::new();
     loop {
         if Instant::now() >= next_prune {
             if let Err(e) = prune(&conn, now_ms() - retention_ms) {
@@ -165,16 +362,18 @@ fn run_writer(
             }
             next_prune = Instant::now() + PRUNE_INTERVAL;
         }
-        let first =
-            match receiver.recv_timeout(next_prune.saturating_duration_since(Instant::now())) {
-                Ok(record) => record,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-        let mut batch = vec![first];
-        batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
+        let timeout = next_prune.saturating_duration_since(Instant::now());
+        let queue_empty = match receiver.drain_batch(&mut batch, MAX_BATCH, timeout) {
+            DrainStatus::Batch { queue_empty } => queue_empty,
+            DrainStatus::Timeout => continue,
+            DrainStatus::Disconnected => return,
+        };
         if let Err(e) = insert(&mut conn, &batch) {
             drops.add(batch.len() as u64, &format!("write failed: {:#}", e));
+        }
+        batch.clear();
+        if queue_empty && batch.capacity() > SHRINK_CAPACITY {
+            batch.shrink_to(SHRINK_CAPACITY);
         }
     }
 }
@@ -186,6 +385,8 @@ fn open_for_writing(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // Cap the writer connection's page cache at 512 KiB instead of SQLite's 2 MiB default
+    conn.pragma_update(None, "cache_size", -512)?;
     create_schema(&mut conn).with_context(|| format!("Failed to set up query log {:?}", path))?;
     Ok(conn)
 }
@@ -1092,9 +1293,9 @@ pub(crate) mod tests {
 
     #[test]
     fn record_drops_instead_of_waiting_when_the_queue_is_full() {
-        let (sender, _receiver) = mpsc::sync_channel(1);
+        let (sender, _receiver) = bounded_queue(1);
         let log = QueryLog {
-            sender,
+            sender: RecordSender::Queue(sender),
             drops: Arc::default(),
         };
         // Nothing drains the queue, so the second record would block forever if it waited.
@@ -1140,6 +1341,159 @@ pub(crate) mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounded_queue_starts_empty_and_drains_batches_in_fifo_order() {
+        let (sender, receiver) = bounded_queue(10);
+        assert_eq!(receiver.allocated_capacity(), 0);
+
+        sender.try_send(record("a.test", "10.0.0.1", 1)).unwrap();
+        sender.try_send(record("b.test", "10.0.0.1", 2)).unwrap();
+        sender.try_send(record("c.test", "10.0.0.1", 3)).unwrap();
+
+        let mut batch = Vec::new();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, 2, Duration::from_secs(1)),
+            DrainStatus::Batch { queue_empty: false }
+        );
+        let names: Vec<_> = batch.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a.test", "b.test"]);
+
+        batch.clear();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, 2, Duration::from_secs(1)),
+            DrainStatus::Batch { queue_empty: true }
+        );
+        let names: Vec<_> = batch.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["c.test"]);
+    }
+
+    #[test]
+    fn bounded_queue_drops_when_full_and_reports_disconnects() {
+        let (sender, receiver) = bounded_queue(2);
+        sender
+            .try_send(record("first.test", "10.0.0.1", 1))
+            .unwrap();
+        sender
+            .try_send(record("second.test", "10.0.0.1", 2))
+            .unwrap();
+        assert_eq!(
+            sender.try_send(record("third.test", "10.0.0.1", 3)),
+            Err(SendError::Full)
+        );
+
+        drop(receiver);
+        assert_eq!(
+            sender.try_send(record("fourth.test", "10.0.0.1", 4)),
+            Err(SendError::Disconnected)
+        );
+
+        let log = QueryLog {
+            sender: RecordSender::Queue(sender),
+            drops: Arc::default(),
+        };
+        log.record(record("fifth.test", "10.0.0.1", 5));
+        assert_ne!(log.drops.last_report_secs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn bounded_queue_drains_remaining_items_then_disconnects_when_all_senders_drop() {
+        let (sender, receiver) = bounded_queue(10);
+        let clone = sender.clone();
+        sender
+            .try_send(record("queued.test", "10.0.0.1", 1))
+            .unwrap();
+
+        drop(sender);
+        let mut batch = Vec::new();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, 10, Duration::from_secs(1)),
+            DrainStatus::Batch { queue_empty: true }
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].name, "queued.test");
+
+        // One sender clone is still alive, so an empty drain times out.
+        batch.clear();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, 10, Duration::from_millis(5)),
+            DrainStatus::Timeout
+        );
+
+        // Dropping the last sender wakes a blocked receiver with Disconnected.
+        let waiter = std::thread::spawn(move || {
+            let mut batch = Vec::new();
+            receiver.drain_batch(&mut batch, 10, Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(clone);
+        assert_eq!(waiter.join().unwrap(), DrainStatus::Disconnected);
+    }
+
+    #[test]
+    fn bounded_queue_wakes_waiting_receiver_when_a_record_arrives() {
+        let (sender, receiver) = bounded_queue(10);
+        let waiter = std::thread::spawn(move || {
+            let mut batch = Vec::new();
+            let status = receiver.drain_batch(&mut batch, 10, Duration::from_secs(5));
+            (
+                status,
+                batch.into_iter().map(|r| r.name).collect::<Vec<_>>(),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        sender.try_send(record("woke.test", "10.0.0.1", 1)).unwrap();
+        let (status, names) = waiter.join().unwrap();
+        assert_eq!(status, DrainStatus::Batch { queue_empty: true });
+        assert_eq!(names, ["woke.test"]);
+    }
+
+    #[test]
+    fn bounded_queue_shrinks_capacity_after_draining_a_burst() {
+        let (sender, receiver) = bounded_queue(QUEUE_CAPACITY);
+        let burst = MAX_BATCH + 500;
+        for i in 0..burst {
+            sender
+                .try_send(record(&format!("q{i}.test"), "10.0.0.1", i as i64))
+                .unwrap();
+        }
+        let peak_capacity = receiver.allocated_capacity();
+        assert!(peak_capacity >= burst);
+
+        let mut batch = Vec::new();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, MAX_BATCH, Duration::from_secs(1)),
+            DrainStatus::Batch { queue_empty: false }
+        );
+        assert_eq!(batch.len(), MAX_BATCH);
+        assert_eq!(receiver.allocated_capacity(), peak_capacity);
+
+        batch.clear();
+        assert_eq!(
+            receiver.drain_batch(&mut batch, MAX_BATCH, Duration::from_secs(1)),
+            DrainStatus::Batch { queue_empty: true }
+        );
+        assert_eq!(batch.len(), 500);
+        assert!(
+            receiver.allocated_capacity() <= MAX_BATCH,
+            "expected capacity to shrink after draining burst, got {}",
+            receiver.allocated_capacity()
+        );
+    }
+
+    #[test]
+    fn open_for_writing_limits_sqlite_page_cache_to_512_kib() {
+        let dir = std::env::temp_dir().join(format!("resolute-qlog-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.sqlite");
+        let conn = open_for_writing(&path).unwrap();
+        let cache_size: i64 = conn
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(cache_size, -512);
     }
 
     #[test]

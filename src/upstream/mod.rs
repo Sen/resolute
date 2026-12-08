@@ -16,10 +16,6 @@ use dot::DotClient;
 
 /// Trait for upstream DNS clients: transport only, the message is sent as given.
 #[async_trait]
-#[expect(
-    clippy::double_must_use,
-    reason = "async_trait adds #[must_use] to the boxed future it returns"
-)]
 pub trait UpstreamClient: Send + Sync {
     /// Send a DNS query and receive a response
     async fn query(&self, message: Message) -> Result<Message>;

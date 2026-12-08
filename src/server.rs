@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-use crate::router::Router;
+use crate::router::{Resolved, Router};
 
 /// How long a TCP client may take to send its next query before the connection is closed.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -283,7 +283,7 @@ impl Transport {
     fn reply_limit(self, request: &Message) -> usize {
         match self {
             Transport::Udp => request
-                .extensions()
+                .edns
                 .as_ref()
                 .map_or(512, |edns| usize::from(edns.max_payload().max(512)))
                 .min(MAX_UDP_REPLY),
@@ -292,15 +292,26 @@ impl Transport {
     }
 }
 
-/// A reply to a client: a message to encode, or a relayed reply's bytes to send as they are.
+/// A reply to a client: a message to encode, pre-encoded wire bytes of a standard query
+/// reply, or a relayed non-standard reply's bytes to send as they are.
 enum Reply {
     Message(Message),
+    CachedWire(Vec<u8>),
     Wire(Vec<u8>),
 }
 
 impl From<Message> for Reply {
     fn from(message: Message) -> Self {
         Reply::Message(message)
+    }
+}
+
+impl From<Resolved> for Reply {
+    fn from(resolved: Resolved) -> Self {
+        match resolved {
+            Resolved::Message(message) => Reply::Message(message),
+            Resolved::Wire(bytes) => Reply::CachedWire(bytes),
+        }
     }
 }
 
@@ -312,8 +323,8 @@ async fn dispatch(
     wire: &[u8],
     client: IpAddr,
 ) -> Result<Reply> {
-    if request.op_code() == OpCode::Query {
-        router.resolve(request, client).await.map(Reply::Message)
+    if request.op_code == OpCode::Query {
+        router.resolve(request, client).await.map(Reply::from)
     } else {
         router.relay(request, wire, client).await.map(Reply::Wire)
     }
@@ -335,15 +346,15 @@ async fn answer<R: Into<Reply>>(
         Ok(request) => request,
         Err(e) => {
             let header = Header::from_bytes(data).ok()?;
-            if header.message_type() == MessageType::Response {
+            if header.message_type == MessageType::Response {
                 debug!("Dropping a DNS response that fails to parse: {}", e);
                 return None;
             }
             // Per packet, and any host can send one
             debug!("Failed to parse DNS message: {}", e);
             return encode(&Message::error_msg(
-                header.id(),
-                header.op_code(),
+                header.id,
+                header.op_code,
                 ResponseCode::FormErr,
             ));
         }
@@ -351,7 +362,7 @@ async fn answer<R: Into<Reply>>(
     // A response is never answered (nor one that fails to parse, above): replying to it
     // could start a loop, and forwarding it would spend an upstream's rate limit on a
     // stray packet.
-    if request.message_type() == MessageType::Response {
+    if request.message_type == MessageType::Response {
         debug!("Dropping a DNS response sent as a query");
         return None;
     }
@@ -366,6 +377,8 @@ async fn answer<R: Into<Reply>>(
     let limit = transport.reply_limit(&request);
     let response = match reply {
         Reply::Message(response) => response,
+        Reply::CachedWire(bytes) if bytes.len() <= limit => return Some(bytes),
+        Reply::CachedWire(bytes) => return truncate_wire_reply(&request, &bytes, limit),
         Reply::Wire(bytes) if bytes.len() <= limit => return Some(bytes),
         Reply::Wire(bytes) => return oversized_relayed_reply(&request, bytes, transport),
     };
@@ -373,18 +386,42 @@ async fn answer<R: Into<Reply>>(
     if bytes.len() <= limit {
         return Some(bytes);
     }
+    truncate_response(&response, bytes.len(), limit)
+}
+
+/// Truncate a standard query reply to its header, question, and a bare OPT (if EDNS),
+/// with TC set so the client retries over TCP.
+fn truncate_response(response: &Message, wire_len: usize, limit: usize) -> Option<Vec<u8>> {
     debug!(
         "Truncating {}-byte reply to the client's {}-byte limit",
-        bytes.len(),
-        limit
+        wire_len, limit
     );
     // The OPT's options (padding, for one) could keep the cut reply over the limit, and
     // the client asks again over TCP anyway, so they are dropped.
     let mut truncated = response.truncate();
-    if let Some(edns) = truncated.extensions_mut() {
+    if let Some(edns) = truncated.edns.as_mut() {
         *edns.options_mut() = OPT::new(Vec::new());
     }
     encode(&truncated)
+}
+
+/// Truncate an oversized cached wire reply the same way as a freshly encoded reply.
+fn truncate_wire_reply(request: &Message, bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if let Ok(response) = Message::from_vec(bytes) {
+        return truncate_response(&response, bytes.len(), limit);
+    }
+    debug!(
+        "Truncating unparsed {}-byte cached reply to the client's {}-byte limit",
+        bytes.len(),
+        limit
+    );
+    let rcode = Header::from_bytes(bytes).map_or(ResponseCode::ServFail, |h| h.response_code);
+    let mut cut = error_response(request, rcode);
+    cut.metadata.truncation = true;
+    if request.edns.is_some() || rcode.high() != 0 {
+        cut.set_edns(Edns::new());
+    }
+    encode(&cut)
 }
 
 /// A relayed reply over the client's limit. It is never re-encoded, which could change the
@@ -402,9 +439,9 @@ fn oversized_relayed_reply(
     // whole reply goes out, past the limit, which a client with a larger receive buffer
     // (BIND's nsupdate has one) still takes.
     let signed =
-        request.additionals().last().is_some_and(|record| {
+        request.additionals.last().is_some_and(|record| {
             matches!(record.record_type(), RecordType::TSIG | RecordType::SIG)
-        }) || !request.signature().is_empty();
+        }) || request.signature().is_some();
     // Over TCP the reply is past 65535 bytes, which the length prefix cannot carry
     if signed && bytes.len() <= MAX_UDP_REPLY && matches!(transport, Transport::Udp) {
         return Some(bytes);
@@ -413,13 +450,14 @@ fn oversized_relayed_reply(
     // after a failure) would send the message upstream a second time, where it may already
     // have been applied.
     let rcode = match Message::from_vec(&bytes) {
-        Ok(reply) => reply.response_code(),
-        Err(_) => Header::from_bytes(&bytes)
-            .map_or(ResponseCode::ServFail, |header| header.response_code()),
+        Ok(reply) => reply.response_code,
+        Err(_) => {
+            Header::from_bytes(&bytes).map_or(ResponseCode::ServFail, |header| header.response_code)
+        }
     };
     let mut cut = error_response(request, rcode);
     // An EDNS request gets an OPT back, which also carries the rcode's high bits
-    if request.extensions().is_some() || rcode.high() != 0 {
+    if request.edns.is_some() || rcode.high() != 0 {
         cut.set_edns(Edns::new());
     }
     encode(&cut)
@@ -437,10 +475,10 @@ fn encode(message: &Message) -> Option<Vec<u8>> {
 
 /// An error reply to `request` that echoes its ID, opcode, question, and RD flag.
 pub(crate) fn error_response(request: &Message, rcode: ResponseCode) -> Message {
-    let mut response = Message::error_msg(request.id(), request.op_code(), rcode);
-    response.set_recursion_desired(request.recursion_desired());
-    response.set_recursion_available(true);
-    response.add_queries(request.queries().to_vec());
+    let mut response = Message::error_msg(request.id, request.op_code, rcode);
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.metadata.recursion_available = true;
+    response.add_queries(request.queries.clone());
     response
 }
 
@@ -450,13 +488,14 @@ mod tests {
     use hickory_proto::op::Query;
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::rdata::opt::EdnsOption;
-    use hickory_proto::rr::{Name, RData, Record, RecordType};
-    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+    use hickory_proto::rr::rdata::tsig::{TSIG, TsigAlgorithm};
+    use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
+    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, NameEncoding};
     use std::str::FromStr;
 
     fn request_bytes() -> Vec<u8> {
-        let mut request = Message::new();
-        request.set_id(777).set_recursion_desired(true);
+        let mut request = Message::new(777, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
         request.add_query(Query::query(
             Name::from_str("example.com.").unwrap(),
             RecordType::A,
@@ -472,12 +511,12 @@ mod tests {
     async fn test_resolved_query_returns_the_resolver_response() {
         let response = reply(&request_bytes(), async |request: &Message| {
             let mut response = request.clone();
-            response.set_message_type(MessageType::Response);
+            response.metadata.message_type = MessageType::Response;
             Ok(response)
         })
         .await;
-        assert_eq!(response.id(), 777);
-        assert_eq!(response.response_code(), ResponseCode::NoError);
+        assert_eq!(response.id, 777);
+        assert_eq!(response.response_code, ResponseCode::NoError);
     }
 
     #[tokio::test]
@@ -486,11 +525,11 @@ mod tests {
             anyhow::bail!("upstream down")
         })
         .await;
-        assert_eq!(response.id(), 777);
-        assert_eq!(response.message_type(), MessageType::Response);
-        assert_eq!(response.response_code(), ResponseCode::ServFail);
-        assert!(response.recursion_desired());
-        assert_eq!(response.queries()[0].name().to_string(), "example.com.");
+        assert_eq!(response.id, 777);
+        assert_eq!(response.message_type, MessageType::Response);
+        assert_eq!(response.response_code, ResponseCode::ServFail);
+        assert!(response.recursion_desired);
+        assert_eq!(response.queries[0].name().to_string(), "example.com.");
     }
 
     #[tokio::test]
@@ -499,8 +538,8 @@ mod tests {
         let mut data = request_bytes()[..12].to_vec();
         data.extend_from_slice(&[0xff, 0xff]);
         let response = reply(&data, async |_: &Message| anyhow::bail!("not called")).await;
-        assert_eq!(response.id(), 777);
-        assert_eq!(response.response_code(), ResponseCode::FormErr);
+        assert_eq!(response.id, 777);
+        assert_eq!(response.response_code, ResponseCode::FormErr);
     }
 
     /// A request for example.com A, with EDNS advertising `udp_size` when given.
@@ -517,10 +556,10 @@ mod tests {
     /// A reply to `request` with 40 A records, about 660 bytes on the wire.
     fn large_response(request: &Message) -> Message {
         let mut response = request.clone();
-        response.set_message_type(MessageType::Response);
+        response.metadata.message_type = MessageType::Response;
         for i in 0..40 {
             response.add_answer(Record::from_rdata(
-                request.queries()[0].name().clone(),
+                request.queries[0].name().clone(),
                 300,
                 RData::A(A::new(192, 0, 2, i)),
             ));
@@ -541,25 +580,25 @@ mod tests {
         let bytes = large_reply(request_with_edns(None), Transport::Udp).await;
         assert!(bytes.len() <= 512, "{} bytes", bytes.len());
         let response = Message::from_vec(&bytes).unwrap();
-        assert!(response.truncated());
-        assert_eq!(response.id(), 777);
-        assert!(response.answers().is_empty());
-        assert_eq!(response.queries()[0].name().to_string(), "example.com.");
+        assert!(response.truncation);
+        assert_eq!(response.id, 777);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.queries[0].name().to_string(), "example.com.");
     }
 
     #[tokio::test]
     async fn test_udp_reply_within_the_edns_size_is_whole() {
         let bytes = large_reply(request_with_edns(Some(1232)), Transport::Udp).await;
         let response = Message::from_vec(&bytes).unwrap();
-        assert!(!response.truncated());
-        assert_eq!(response.answers().len(), 40);
+        assert!(!response.truncation);
+        assert_eq!(response.answers.len(), 40);
     }
 
     #[tokio::test]
     async fn test_udp_reply_over_the_edns_size_is_truncated() {
         let bytes = large_reply(request_with_edns(Some(600)), Transport::Udp).await;
         assert!(bytes.len() <= 600, "{} bytes", bytes.len());
-        assert!(Message::from_vec(&bytes).unwrap().truncated());
+        assert!(Message::from_vec(&bytes).unwrap().truncation);
     }
 
     #[tokio::test]
@@ -581,16 +620,16 @@ mod tests {
         .unwrap();
         assert!(bytes.len() <= 512, "{} bytes", bytes.len());
         let response = Message::from_vec(&bytes).unwrap();
-        assert!(response.truncated());
-        assert!(response.extensions().is_some());
+        assert!(response.truncation);
+        assert!(response.edns.is_some());
     }
 
     #[tokio::test]
     async fn test_tcp_reply_is_never_truncated() {
         let bytes = large_reply(request_with_edns(None), Transport::Tcp).await;
         let response = Message::from_vec(&bytes).unwrap();
-        assert!(!response.truncated());
-        assert_eq!(response.answers().len(), 40);
+        assert!(!response.truncation);
+        assert_eq!(response.answers.len(), 40);
     }
 
     const SRC: &str = "127.0.0.1:5353";
@@ -659,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_response_gets_no_reply_and_goes_nowhere() {
         let mut response = Message::from_vec(&request_bytes()).unwrap();
-        response.set_message_type(MessageType::Response);
+        response.metadata.message_type = MessageType::Response;
         let reply = answer(
             &response.to_vec().unwrap(),
             Transport::Udp,
@@ -676,14 +715,12 @@ mod tests {
         unparsable.resize(600, 0xff);
         // Parses, and sent without name compression: re-encoded, it would fit in 512 bytes
         let mut parsable = large_response(&request);
-        let mut answers = parsable.take_answers();
-        answers.truncate(20);
-        parsable.add_answers(answers);
-        parsable.set_response_code(ResponseCode::Refused);
+        parsable.answers.truncate(20);
+        parsable.metadata.response_code = ResponseCode::Refused;
         assert!(parsable.to_vec().unwrap().len() <= 512);
         let mut uncompressed = Vec::new();
         let mut encoder = BinEncoder::new(&mut uncompressed);
-        encoder.set_canonical_names(true);
+        encoder.set_name_encoding(NameEncoding::Uncompressed);
         parsable.emit(&mut encoder).unwrap();
         let parsable = uncompressed;
         for relayed in [unparsable, parsable] {
@@ -695,10 +732,10 @@ mod tests {
             .unwrap();
             let reply = Message::from_vec(&bytes).unwrap();
             assert_eq!(
-                (reply.id(), reply.response_code(), reply.truncated()),
+                (reply.id, reply.response_code, reply.truncation),
                 (777, ResponseCode::Refused, false)
             );
-            assert!(reply.answers().is_empty());
+            assert!(reply.answers.is_empty());
         }
         // An EDNS request's cut reply has an OPT
         let bytes = relayed_answer(
@@ -707,7 +744,7 @@ mod tests {
             oversized_wire(0),
         )
         .await;
-        assert!(Message::from_vec(&bytes).unwrap().extensions().is_some());
+        assert!(Message::from_vec(&bytes).unwrap().edns.is_some());
     }
 
     /// 600 bytes that parse only as far as the header, with QR set and rcode `rcode`
@@ -728,14 +765,21 @@ mod tests {
     #[tokio::test]
     async fn test_oversized_relayed_reply_to_a_signed_request_goes_whole_up_to_8_kib() {
         let mut request = Message::from_vec(&request_bytes()).unwrap();
-        request.add_additional(Record::from_rdata(
+        let mut tsig = Record::from_rdata(
             Name::from_str("key.").unwrap(),
             0,
-            RData::Unknown {
-                code: RecordType::TSIG,
-                rdata: hickory_proto::rr::rdata::NULL::with(vec![0; 8]),
-            },
-        ));
+            RData::TSIG(TSIG::new(
+                TsigAlgorithm::HmacSha256,
+                0,
+                300,
+                vec![0; 32],
+                777,
+                None,
+                Vec::new(),
+            )),
+        );
+        tsig.dns_class = DNSClass::ANY;
+        request.add_additional(tsig);
         let request = request.to_vec().unwrap();
         let wire = oversized_wire(0);
         let bytes = relayed_answer(&request, Transport::Udp, wire.clone()).await;
@@ -744,7 +788,7 @@ mod tests {
         let mut wire = oversized_wire(0);
         wire.resize(MAX_UDP_REPLY + 1, 0xff);
         let bytes = relayed_answer(&request, Transport::Udp, wire).await;
-        assert_eq!(Message::from_vec(&bytes).unwrap().answers().len(), 0);
+        assert_eq!(Message::from_vec(&bytes).unwrap().answers.len(), 0);
         assert!(bytes.len() < 512);
     }
 
@@ -763,7 +807,7 @@ mod tests {
         let bytes = relayed_answer(&request_bytes(), Transport::Tcp, wire).await;
         let reply = Message::from_vec(&bytes).unwrap();
         assert_eq!(
-            (reply.response_code(), reply.truncated()),
+            (reply.response_code, reply.truncation),
             (ResponseCode::Refused, false)
         );
     }
@@ -773,11 +817,11 @@ mod tests {
         let request = Message::from_vec(&request_bytes()).unwrap();
         let mut reply = large_response(&request);
         reply.set_edns(hickory_proto::op::Edns::new());
-        reply.set_response_code(ResponseCode::BADCOOKIE);
+        reply.metadata.response_code = ResponseCode::BADCOOKIE;
         let bytes = relayed_answer(&request_bytes(), Transport::Udp, reply.to_vec().unwrap()).await;
         let cut = Message::from_vec(&bytes).unwrap();
         assert_eq!(
-            (cut.response_code(), cut.truncated()),
+            (cut.response_code, cut.truncation),
             (ResponseCode::BADCOOKIE, false)
         );
     }
@@ -807,5 +851,75 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_oversized_cached_wire_reply_is_truncated_with_tc_over_udp() {
+        let bytes = answer(
+            &request_with_edns(None),
+            Transport::Udp,
+            async |request: &Message| {
+                Ok(Reply::CachedWire(large_response(request).to_vec().unwrap()))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(bytes.len() <= 512, "{} bytes", bytes.len());
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(response.truncation);
+        assert_eq!(response.id, 777);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.queries[0].name().to_string(), "example.com.");
+    }
+
+    #[tokio::test]
+    async fn test_oversized_cached_wire_reply_drops_edns_options_and_sets_tc() {
+        let bytes = answer(
+            &request_with_edns(Some(512)),
+            Transport::Udp,
+            async |request: &Message| {
+                let mut response = large_response(request);
+                let mut edns = Edns::new();
+                edns.options_mut()
+                    .insert(EdnsOption::Unknown(12, vec![0; 600]));
+                response.set_edns(edns);
+                Ok(Reply::CachedWire(response.to_vec().unwrap()))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(bytes.len() <= 512, "{} bytes", bytes.len());
+        let response = Message::from_vec(&bytes).unwrap();
+        assert!(response.truncation);
+        assert!(response.answers.is_empty());
+        let edns = response.edns.expect("bare OPT must remain");
+        assert!(edns.options().as_ref().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cached_wire_reply_within_limit_goes_whole_and_tcp_never_truncates() {
+        let udp_req = request_with_edns(Some(1232));
+        let expected_wire = large_response(&Message::from_vec(&udp_req).unwrap())
+            .to_vec()
+            .unwrap();
+        let udp_bytes = answer(&udp_req, Transport::Udp, async |_: &Message| {
+            Ok(Reply::CachedWire(expected_wire.clone()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(udp_bytes, expected_wire);
+
+        let tcp_bytes = answer(
+            &request_with_edns(None),
+            Transport::Tcp,
+            async |request: &Message| {
+                Ok(Reply::CachedWire(large_response(request).to_vec().unwrap()))
+            },
+        )
+        .await
+        .unwrap();
+        let response = Message::from_vec(&tcp_bytes).unwrap();
+        assert!(!response.truncation);
+        assert_eq!(response.answers.len(), 40);
     }
 }

@@ -4,8 +4,8 @@
 
 use crate::config::EdnsSubnet;
 use hickory_proto::op::Message;
-use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::RData;
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use std::net::IpAddr;
 use tracing::trace;
 
@@ -27,15 +27,11 @@ pub fn add_edns_client_subnet(message: &mut Message, subnet: &EdnsSubnet) {
 
     trace!(
         "Adding EDNS Client Subnet: {}/{} (scope: {})",
-        subnet.ip,
-        source_prefix_len,
-        scope_prefix_len
+        subnet.ip, source_prefix_len, scope_prefix_len
     );
 
     // Check if OPT record already exists
-    let edns = message.extensions_mut();
-
-    if let Some(opt) = edns {
+    if let Some(opt) = message.edns.as_mut() {
         // OPT record exists, add/update ECS option
         opt.options_mut().insert(ecs_option);
     } else {
@@ -54,7 +50,7 @@ pub fn add_edns_client_subnet(message: &mut Message, subnet: &EdnsSubnet) {
 /// client subnet was used by the authoritative server.
 #[allow(dead_code)]
 pub fn extract_edns_client_subnet(message: &Message) -> Option<ClientSubnet> {
-    let edns = message.extensions().as_ref()?;
+    let edns = message.edns.as_ref()?;
 
     for (_code, option) in edns.options().as_ref().iter() {
         if let EdnsOption::Subnet(subnet) = option {
@@ -69,8 +65,8 @@ pub fn extract_edns_client_subnet(message: &Message) -> Option<ClientSubnet> {
 pub fn extract_response_ips(message: &Message) -> Vec<IpAddr> {
     let mut ips = Vec::new();
 
-    for answer in message.answers() {
-        match answer.data() {
+    for answer in &message.answers {
+        match &answer.data {
             RData::A(a) => ips.push(IpAddr::V4(a.0)),
             RData::AAAA(aaaa) => ips.push(IpAddr::V6(aaaa.0)),
             _ => {}
@@ -87,11 +83,8 @@ mod tests {
     use hickory_proto::rr::{Name, RecordType};
 
     fn create_test_query() -> Message {
-        let mut message = Message::new();
-        message.set_id(1234);
-        message.set_message_type(MessageType::Query);
-        message.set_op_code(OpCode::Query);
-        message.set_recursion_desired(true);
+        let mut message = Message::new(1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
 
         let name = Name::from_ascii("example.com").unwrap();
         let query = Query::query(name, RecordType::A);
@@ -110,7 +103,7 @@ mod tests {
 
         add_edns_client_subnet(&mut message, &subnet);
 
-        let edns = message.extensions().as_ref().expect("EDNS should be present");
+        let edns = message.edns.as_ref().expect("EDNS should be present");
         let mut found = false;
         for (_code, option) in edns.options().as_ref().iter() {
             if let EdnsOption::Subnet(subnet) = option {
@@ -131,7 +124,7 @@ mod tests {
 
         add_edns_client_subnet(&mut message, &subnet);
 
-        let edns = message.extensions().as_ref().expect("EDNS should be present");
+        let edns = message.edns.as_ref().expect("EDNS should be present");
         let mut found = false;
         for (_code, option) in edns.options().as_ref().iter() {
             if let EdnsOption::Subnet(s) = option {
@@ -152,7 +145,7 @@ mod tests {
 
         add_edns_client_subnet(&mut message, &subnet);
 
-        let edns = message.extensions().as_ref().expect("EDNS should be present");
+        let edns = message.edns.as_ref().expect("EDNS should be present");
         let mut found = false;
         for (_code, option) in edns.options().as_ref().iter() {
             if let EdnsOption::Subnet(s) = option {

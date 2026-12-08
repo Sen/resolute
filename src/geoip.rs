@@ -249,10 +249,9 @@ async fn download_mmdb(
     }
 
     // Build HTTP client with optional proxy
-    let mut client_builder = reqwest::Client::builder()
+    let mut client_builder = crate::http_client_builder()
         .timeout(Duration::from_secs(300)) // 5 minutes timeout for large files
-        .connect_timeout(Duration::from_secs(30))
-        .use_rustls_tls();
+        .connect_timeout(Duration::from_secs(30));
 
     if let Some(proxy_cfg) = proxy_config {
         client_builder = client_builder.proxy(reqwest_proxy(&proxy_cfg.url)?);

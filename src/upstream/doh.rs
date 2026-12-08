@@ -31,11 +31,10 @@ impl DohClient {
 
     /// Create a new DOH client with optional proxy
     pub fn with_proxy(name: String, url: String, proxy: Option<&ProxyConfig>) -> Result<Self> {
-        let mut builder = Client::builder()
+        let mut builder = crate::http_client_builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .use_rustls_tls();
+            .pool_max_idle_per_host(2);
 
         // Configure proxy if specified
         if let Some(proxy_config) = proxy {
@@ -121,7 +120,7 @@ impl UpstreamClient for DohClient {
         debug!(
             "[{}] DOH query for {:?}",
             self.name,
-            message.queries().first().map(|q| q.name().to_string())
+            message.queries.first().map(|q| q.name().to_string())
         );
 
         // POST first (more reliable for larger queries). GET only when the server rejects
@@ -173,11 +172,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn create_test_query(domain: &str) -> Message {
-        let mut message = Message::new();
-        message.set_id(1234);
-        message.set_message_type(MessageType::Query);
-        message.set_op_code(OpCode::Query);
-        message.set_recursion_desired(true);
+        let mut message = Message::new(1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
 
         let name = Name::from_ascii(domain).unwrap();
         let query = Query::query(name, RecordType::A);
@@ -229,7 +225,7 @@ mod tests {
             .query(create_test_query("example.com."))
             .await
             .unwrap();
-        assert_eq!(response.id(), 1234);
+        assert_eq!(response.id, 1234);
         assert_eq!(*seen.lock().unwrap(), ["POST", "GET"]);
     }
 
@@ -238,7 +234,7 @@ mod tests {
         let (url, seen) = fake_server(StatusCode::METHOD_NOT_ALLOWED).await;
         let client = DohClient::new("fake".to_string(), url).unwrap();
         let mut update = create_test_query("example.com.");
-        update.set_op_code(OpCode::Update);
+        update.metadata.op_code = OpCode::Update;
 
         let err = client.relay(update.to_vec().unwrap()).await.unwrap_err();
 
@@ -272,6 +268,6 @@ mod tests {
         let query = create_test_query("example.com");
         let response = client.query(query).await.unwrap();
 
-        assert!(!response.answers().is_empty());
+        assert!(!response.answers.is_empty());
     }
 }

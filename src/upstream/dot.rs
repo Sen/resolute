@@ -123,15 +123,7 @@ impl DotClient {
         hostname: String,
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self> {
-        // Build TLS config with default root certificates
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        let tls_connector = TlsConnector::from(Arc::new(tls_config));
+        let tls_connector = TlsConnector::from(Arc::new(crate::tls_client_config(&[])));
 
         // Only a SOCKS5 proxy can carry a DoT connection. Refuse any other rather than
         // connect directly while the route says the query went through the proxy.
@@ -296,7 +288,7 @@ fn length_prefixed(wire: &[u8]) -> Result<Vec<u8>> {
 async fn ask(stream: &mut TlsConnection, framed: &[u8], query: &Message) -> Result<Message> {
     let reply = Message::from_bytes(&exchange(stream, framed).await?)
         .context("Failed to parse DOT response")?;
-    if reply.id() != query.id() || !same_questions(reply.queries(), query.queries()) {
+    if reply.id != query.id || !same_questions(&reply.queries, &query.queries) {
         anyhow::bail!("DOT response does not answer the query sent");
     }
     Ok(reply)
@@ -337,7 +329,7 @@ impl UpstreamClient for DotClient {
         debug!(
             "[{}] DOT query for {:?}",
             self.name,
-            message.queries().first().map(|q| q.name().to_string())
+            message.queries.first().map(|q| q.name().to_string())
         );
 
         tokio::time::timeout(self.timeout, self.send_query(&message))
@@ -367,11 +359,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn create_test_query(domain: &str) -> Message {
-        let mut message = Message::new();
-        message.set_id(1234);
-        message.set_message_type(MessageType::Query);
-        message.set_op_code(OpCode::Query);
-        message.set_recursion_desired(true);
+        let mut message = Message::new(1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
 
         let name = Name::from_ascii(domain).unwrap();
         let query = Query::query(name, RecordType::A);
@@ -474,6 +463,7 @@ mod tests {
     /// then does `after_reply`. It answers an UPDATE as a resolver without UPDATE support
     /// may: NOTIMP, opcode QUERY, and an empty question section. Returns its address and a count of accepted connections.
     async fn local_dot_server(after_reply: AfterReply) -> (String, Arc<AtomicUsize>) {
+        crate::install_crypto_provider();
         let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/dot.crt")).unwrap();
         let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/dot.key")).unwrap();
         let config = rustls::ServerConfig::builder()
@@ -500,11 +490,11 @@ mod tests {
                         let mut query = vec![0u8; u16::from_be_bytes(len).into()];
                         tls.read_exact(&mut query).await.unwrap();
                         let mut reply = Message::from_vec(&query).unwrap();
-                        reply.set_message_type(MessageType::Response);
-                        if reply.op_code() == OpCode::Update {
-                            reply.take_queries();
-                            reply.set_op_code(OpCode::Query);
-                            reply.set_response_code(ResponseCode::NotImp);
+                        reply.metadata.message_type = MessageType::Response;
+                        if reply.op_code == OpCode::Update {
+                            reply.queries.clear();
+                            reply.metadata.op_code = OpCode::Query;
+                            reply.metadata.response_code = ResponseCode::NotImp;
                         }
                         let mut reply = reply.to_vec().unwrap();
                         reply.splice(0..0, (reply.len() as u16).to_be_bytes());
@@ -545,10 +535,7 @@ mod tests {
 
         for domain in ["a.example.com", "b.example.com", "c.example.com"] {
             let response = client.query(create_test_query(domain)).await.unwrap();
-            assert_eq!(
-                response.queries()[0].name().to_string(),
-                format!("{domain}.")
-            );
+            assert_eq!(response.queries[0].name().to_string(), format!("{domain}."));
         }
 
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -591,7 +578,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.queries()[0].name().to_string(), "b.example.com.");
+        assert_eq!(response.queries[0].name().to_string(), "b.example.com.");
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
@@ -605,13 +592,13 @@ mod tests {
             .await
             .unwrap();
         let mut update = create_test_query("example.com");
-        update.set_op_code(OpCode::Update);
+        update.metadata.op_code = OpCode::Update;
         let reply = client.relay(update.to_vec().unwrap()).await.unwrap();
 
         // NOTIMP with opcode QUERY and no question: taken as the reply all the same
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(
-            (reply.id(), reply.response_code(), reply.queries().len()),
+            (reply.id, reply.response_code, reply.queries.len()),
             (1234, ResponseCode::NotImp, 0)
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
@@ -622,7 +609,7 @@ mod tests {
         let (server, accepted) = local_dot_server(AfterReply::KeepOpen).await;
         let client = local_client(server);
         let mut update = create_test_query("example.com");
-        update.set_op_code(OpCode::Update);
+        update.metadata.op_code = OpCode::Update;
 
         client.relay(update.to_vec().unwrap()).await.unwrap();
         client
@@ -647,7 +634,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.queries()[0].name().to_string(), "b.example.com.");
+        assert_eq!(response.queries[0].name().to_string(), "b.example.com.");
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
@@ -687,6 +674,6 @@ mod tests {
         let query = create_test_query("example.com");
         let response = client.query(query).await.unwrap();
 
-        assert!(!response.answers().is_empty());
+        assert!(!response.answers.is_empty());
     }
 }

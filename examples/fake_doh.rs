@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use hickory_proto::op::{Message, MessageType};
+use hickory_proto::op::Message;
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
@@ -35,15 +35,11 @@ async fn answer(body: Bytes) -> Response {
     let Ok(request) = Message::from_bytes(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut response = Message::new();
-    response
-        .set_id(request.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(request.op_code())
-        .set_recursion_desired(request.recursion_desired())
-        .set_recursion_available(true)
-        .add_queries(request.queries().to_vec());
-    if let Some(query) = request.queries().first()
+    let mut response = Message::response(request.id, request.op_code);
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.metadata.recursion_available = true;
+    response.add_queries(request.queries.clone());
+    if let Some(query) = request.queries.first()
         && query.query_type() == RecordType::A
     {
         for ip in ANSWERS {

@@ -5,26 +5,24 @@ edition = "2024"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-hickory-proto = "0.25"
-hickory-server = "0.25"
-hickory-resolver = "0.25"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "socks"] }
+hickory-proto = "0.26"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-maxminddb = "0.27.1"
+maxminddb = "0.33"
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
+toml = "1.2"
 ipnet = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 async-trait = "0.1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
-dirs = "6"
+dirs = "7"
 flate2 = "1"
 tokio-socks = "0.5"
 socket2 = "0.6"
@@ -39,7 +37,15 @@ memory-stats = "1"
 
 # jemalloc for better memory performance (Linux/macOS only)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6.1"
+tikv-jemallocator = "0.8"
+
+# mimalloc for better memory performance on Windows MSVC
+[target.'cfg(target_env = "msvc")'.dependencies]
+mimalloc = "0.1"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
 
 # Lints beyond clippy's defaults that catch needless copies and panics. Tests may still
 # unwrap (see clippy.toml).

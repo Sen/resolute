@@ -687,6 +687,7 @@ mod tests {
         records: Vec<QueryRecord>,
         credentials: Option<(&str, &str)>,
     ) -> (String, TempDir) {
+        crate::install_crypto_provider();
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "resolute-web-{}-{}",

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{Level, debug, info, trace, warn};
 
-use crate::cache::{CacheHit, CacheKey, DnsCache, RefreshGuard, reply_to};
+use crate::cache::{CacheHit, CacheKey, CachedWire, DnsCache, RefreshGuard, reply_to};
 use crate::config::{Config, EdnsClientIp, EdnsSubnet, ProxyConfig, Rule, UpstreamConfig};
 use crate::domain_list::{DomainList, DomainListLoader, DomainMatcher, normalize_name};
 use crate::edns::{add_edns_client_subnet, extract_response_ips};
@@ -94,7 +94,7 @@ impl Route {
     /// client's DNS Cookie is dropped: it belongs to the client and Resolute, and an
     /// upstream echoing it would put one client's cookie in an answer shared with others.
     async fn query(&self, mut message: Message) -> Result<Message> {
-        if let Some(edns) = message.extensions_mut() {
+        if let Some(edns) = message.edns.as_mut() {
             edns.options_mut().remove(EdnsCode::Cookie);
         }
         if let Some(subnet) = &self.edns_subnet {
@@ -312,20 +312,57 @@ async fn load_domain_lists(config: &Config) -> Vec<DomainList> {
         .and_then(|name| config.proxies.get(name))
         .map(|p| p.url.clone());
 
-    let mut loader = DomainListLoader::new(
+    let loader = DomainListLoader::new(
         config.domain_list.url.clone(),
         domain_list_proxy_url,
         config.domain_list.get_cache_dir(),
         config.domain_list.update_interval_hours,
     );
 
-    let mut domain_lists = Vec::new();
+    // Collect every requested geosite name across all rules so dlc.dat is scanned once
+    // on demand, and count uses so each list can be moved out on its last use without cloning.
+    let mut remaining_uses: HashMap<String, usize> = HashMap::new();
+    for rule in &config.rules {
+        for name in &rule.domain_list {
+            *remaining_uses.entry(name.to_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    let mut preloaded = if remaining_uses.is_empty() {
+        Ok(HashMap::new())
+    } else {
+        loader
+            .load_all(remaining_uses.keys().map(String::as_str))
+            .await
+            .map_err(|e| e.to_string())
+    };
+
+    let mut domain_lists = Vec::with_capacity(config.rules.len());
     for (idx, rule) in config.rules.iter().enumerate() {
         let mut loaded_domains = DomainList::new();
 
         // Load from domain_list (geosite names like "cn", "google")
         for name in &rule.domain_list {
-            match loader.load(name).await {
+            let key = name.to_lowercase();
+            let result = match preloaded.as_mut() {
+                Ok(map) => {
+                    let last_use = match remaining_uses.get_mut(&key) {
+                        Some(count) => {
+                            *count = count.saturating_sub(1);
+                            *count == 0
+                        }
+                        None => true,
+                    };
+                    let entry = if last_use {
+                        map.remove(&key)
+                    } else {
+                        map.get(&key).cloned()
+                    };
+                    entry.ok_or_else(|| format!("Domain list '{}' not found in geosite.dat", name))
+                }
+                Err(err) => Err(err.clone()),
+            };
+            match result {
                 Ok(list) => {
                     info!(
                         "Rule #{}: Loaded domain list '{}': {} rules",
@@ -372,6 +409,14 @@ async fn load_domain_lists(config: &Config) -> Vec<DomainList> {
         domain_lists.push(loaded_domains);
     }
     domain_lists
+}
+
+/// The reply to a resolved standard DNS query: a freshly fetched message, or pre-encoded
+/// wire bytes built from a cache entry.
+#[derive(Debug)]
+pub enum Resolved {
+    Message(Message),
+    Wire(Vec<u8>),
 }
 
 /// DNS Router that handles rule matching and upstream selection
@@ -478,13 +523,10 @@ impl Router {
     /// A stale answer from the cache starts a background refresh of that query. With the
     /// cache on, a query that misses it while an identical one is being asked upstream
     /// waits for that leading query and shares its outcome (a coalesced query).
-    pub async fn resolve(self: &Arc<Self>, request: &Message, client: IpAddr) -> Result<Message> {
+    pub async fn resolve(self: &Arc<Self>, request: &Message, client: IpAddr) -> Result<Resolved> {
         let started = Instant::now();
         let time_ms = now_ms();
-        let query = request
-            .queries()
-            .first()
-            .context("No query in DNS message")?;
+        let query = request.queries.first().context("No query in DNS message")?;
         let query_name = query.name().to_string();
         let query_type = query.query_type();
 
@@ -518,19 +560,20 @@ impl Router {
         let key = self.cache.key(request);
 
         let serve_hit = |hit: CacheHit, key: &CacheKey| {
+            let rcode = hit.wire.rcode();
             info!(
                 "{} {:?} [{}] => {}",
                 query_name.trim_end_matches('.'),
                 query_type,
                 if hit.stale { "STALE" } else { "CACHE" },
-                result_text(&hit.reply, &hit.answers)
+                result_text(rcode, &hit.answers)
             );
             record(
                 Some(hit.route.clone()),
                 true,
                 hit.stale,
                 false,
-                hit.reply.response_code(),
+                rcode,
                 Some(&hit.answers),
                 None,
             );
@@ -542,7 +585,7 @@ impl Router {
                 let query = query.clone();
                 tokio::spawn(async move { router.refresh(&request, &query, refresh).await });
             }
-            hit.reply
+            Resolved::Wire(hit.wire.into_bytes())
         };
         let log_coalesced = |result: &dyn fmt::Display| {
             info!(
@@ -591,7 +634,7 @@ impl Router {
                     leading.finish(|| Forwarded::Answered {
                         by: AnsweredBy::Cache { stale: hit.stale },
                         route: hit.route.clone(),
-                        response: hit.reply.clone(),
+                        response: ForwardedResponse::Cached(hit.wire.clone()),
                         answers: hit.answers.clone(),
                     });
                     return Ok(serve_hit(hit, &leading.key));
@@ -602,7 +645,7 @@ impl Router {
                     .await;
                 if let Forwarded::Answered {
                     route,
-                    response,
+                    response: ForwardedResponse::Message(response),
                     answers,
                     ..
                 } = &forwarded
@@ -624,11 +667,20 @@ impl Router {
                 response,
                 answers,
             } => {
-                let reply = reply_to(response, request);
+                let (reply, rcode) = match response {
+                    ForwardedResponse::Message(response) => {
+                        let reply = reply_to(response, request);
+                        let rcode = reply.response_code;
+                        (Resolved::Message(reply), rcode)
+                    }
+                    ForwardedResponse::Cached(cached) => {
+                        let rcode = cached.rcode();
+                        (Resolved::Wire(cached.retarget(request)), rcode)
+                    }
+                };
                 if coalesced {
-                    log_coalesced(&result_text(&reply, &answers));
+                    log_coalesced(&result_text(rcode, &answers));
                 }
-                let rcode = reply.response_code();
                 let (cached, stale) = match by {
                     AnsweredBy::Upstream => (false, false),
                     AnsweredBy::Cache { stale } => (true, stale),
@@ -659,7 +711,10 @@ impl Router {
                     None,
                     Some(error),
                 );
-                Ok(error_response(request, ResponseCode::ServFail))
+                Ok(Resolved::Message(error_response(
+                    request,
+                    ResponseCode::ServFail,
+                )))
             }
             Forwarded::Failed(route, e) => {
                 if coalesced {
@@ -693,20 +748,19 @@ impl Router {
     pub async fn relay(&self, request: &Message, wire: &[u8], client: IpAddr) -> Result<Vec<u8>> {
         let started = Instant::now();
         let time_ms = now_ms();
-        let Some(zone) = request.queries().first() else {
-            let rcode = match request.op_code() {
+        let Some(zone) = request.queries.first() else {
+            let rcode = match request.op_code {
                 OpCode::Update => ResponseCode::FormErr,
                 _ => ResponseCode::NotImp,
             };
             debug!(
                 "{:?} message without a zone => {:?}",
-                request.op_code(),
-                rcode
+                request.op_code, rcode
             );
             return Ok(error_response(request, rcode).to_vec()?);
         };
         let zone_name = zone.name().to_string();
-        let kind = request.op_code();
+        let kind = request.op_code;
 
         let (order, match_info) = self.routes.select(&normalize_name(&zone_name));
         let (earlier, last) = order.all();
@@ -739,12 +793,12 @@ impl Router {
                 async {
                     let reply = route.endpoint.client.relay(wire.to_vec()).await?;
                     let header = Header::from_bytes(&reply).context("Reply too short")?;
-                    if header.message_type() != MessageType::Response {
+                    if header.message_type != MessageType::Response {
                         anyhow::bail!("Reply is not a DNS response");
                     }
                     // The full rcode, EDNS bits included, when the reply parses
                     let rcode = Message::from_vec(&reply)
-                        .map_or_else(|_| header.response_code(), |reply| reply.response_code());
+                        .map_or_else(|_| header.response_code, |reply| reply.response_code);
                     anyhow::Ok((reply, rcode))
                 }
                 .await,
@@ -753,9 +807,8 @@ impl Router {
         };
         let (result, rcode, error) = match replied {
             Some(Ok((mut reply, rcode))) => {
-                reply[..2].copy_from_slice(&request.id().to_be_bytes());
-                let mut shown = Message::new();
-                shown.set_response_code(rcode);
+                reply[..2].copy_from_slice(&request.id.to_be_bytes());
+                let shown = Message::error_msg(0, kind, rcode);
                 log_answer(Origin::Client, &zone_name, kind, &route_record, &shown, "");
                 (Ok(reply), rcode, None)
             }
@@ -825,10 +878,14 @@ impl Router {
         match forwarded {
             Forwarded::Answered {
                 route,
-                response,
+                response: ForwardedResponse::Message(response),
                 answers,
                 ..
             } => self.cache.store(key, &response, answers, route).await,
+            Forwarded::Answered {
+                response: ForwardedResponse::Cached(_),
+                ..
+            } => {}
             // Logged by forward, at debug like any rate-limited query
             Forwarded::RateLimited(_) => {}
             Forwarded::Failed(route, e) => {
@@ -1003,8 +1060,8 @@ impl Router {
         );
         Forwarded::Answered {
             by: AnsweredBy::Upstream,
-            route: Arc::new(route_record),
-            response,
+            route: self.cache.intern_route(route_record),
+            response: ForwardedResponse::Message(response),
             answers,
         }
     }
@@ -1083,7 +1140,7 @@ impl Router {
                 ));
             }
         };
-        let reason = match response.response_code() {
+        let reason = match response.response_code {
             ResponseCode::ServFail => "ServFail",
             ResponseCode::Refused => "Refused",
             _ => return Ok(response),
@@ -1171,12 +1228,18 @@ enum AnsweredBy {
     },
 }
 
+#[derive(Clone)]
+enum ForwardedResponse {
+    Message(Message),
+    Cached(CachedWire),
+}
+
 enum Forwarded {
     Answered {
         by: AnsweredBy,
         /// How the query was routed; for a cache answer, how the cached answer was
         route: Arc<RouteRecord>,
-        response: Message,
+        response: ForwardedResponse,
         /// The response's addresses as logged, `ip(CC), ...`
         answers: Arc<str>,
     },
@@ -1303,25 +1366,25 @@ fn log_answer(
         route.proxy.as_deref().unwrap_or("direct"),
         passed_over,
         route.ecs.as_deref().unwrap_or("none"),
-        result_text(response, answers)
+        result_text(response.response_code, answers)
     );
 }
 
 /// The part of a log line after `=>`: the answers, or the response code when there are none.
 /// Formatted only when the line is written.
-fn result_text<'a>(response: &'a Message, answers: &'a str) -> ResultText<'a> {
-    ResultText { response, answers }
+fn result_text<'a>(rcode: ResponseCode, answers: &'a str) -> ResultText<'a> {
+    ResultText { rcode, answers }
 }
 
 struct ResultText<'a> {
-    response: &'a Message,
+    rcode: ResponseCode,
     answers: &'a str,
 }
 
 impl fmt::Display for ResultText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.answers.is_empty() {
-            write!(f, "{:?}", self.response.response_code())
+            write!(f, "{:?}", self.rcode)
         } else {
             f.write_str(self.answers)
         }
@@ -1451,7 +1514,7 @@ upstream = "check"
         seen: &Mutex<Vec<(String, Message)>>,
         name: &str,
     ) -> (String, Option<String>, Option<usize>) {
-        let mut message = Message::new();
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
         message.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
         let (order, info) = routes.select(&normalize_name(name));
         order.last.query(message).await.unwrap();
@@ -1500,7 +1563,7 @@ upstream = "check"
     #[tokio::test]
     async fn test_a_route_without_ecs_passes_the_client_subnet_but_not_its_cookie() {
         let (routes, _, seen) = compile(CONFIG);
-        let mut message = Message::new();
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
         message.add_query(Query::query(
             Name::from_ascii("unmatched.test.").unwrap(),
             RecordType::A,
@@ -1522,7 +1585,7 @@ upstream = "check"
             .await
             .unwrap();
         let (_, sent) = seen.lock().unwrap().pop().unwrap();
-        let options = sent.extensions().as_ref().unwrap().options();
+        let options = sent.edns.as_ref().unwrap().options();
         assert!(options.get(EdnsCode::Cookie).is_none());
         let ecs = extract_edns_client_subnet(&sent).map(|s| s.addr().to_string());
         assert_eq!(ecs.as_deref(), Some("192.0.2.0"));
@@ -1540,7 +1603,7 @@ upstream = "check"
         let check = routes.geoip_check.as_ref().unwrap();
         assert_eq!(check.country, "CN");
 
-        let mut message = Message::new();
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
         message.add_query(Query::query(
             Name::from_ascii("x.test.").unwrap(),
             RecordType::A,
@@ -1586,8 +1649,8 @@ upstream = "check"
                 return Err(std::io::Error::new(timed_out, "upstream timed out").into());
             }
             let mut response = message.clone();
-            response.set_message_type(hickory_proto::op::MessageType::Response);
-            let name = message.queries()[0].name().clone();
+            response.metadata.message_type = hickory_proto::op::MessageType::Response;
+            let name = message.queries[0].name().clone();
             response.add_answer(hickory_proto::rr::Record::from_rdata(
                 name,
                 300,
@@ -1655,10 +1718,21 @@ upstream = "up"
     }
 
     fn request(id: u16, name: &str) -> Message {
-        let mut request = Message::new();
-        request.set_id(id).set_recursion_desired(true);
+        let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
         request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
         request
+    }
+
+    impl Resolved {
+        fn into_message(self) -> Message {
+            match self {
+                Resolved::Message(message) => message,
+                Resolved::Wire(bytes) => {
+                    Message::from_vec(&bytes).expect("cached wire reply must parse")
+                }
+            }
+        }
     }
 
     type Resolving = tokio::task::JoinHandle<Result<Message>>;
@@ -1668,7 +1742,12 @@ upstream = "up"
         (1..=count)
             .map(|id| {
                 let (router, request) = (router.clone(), request(id, name));
-                tokio::spawn(async move { router.resolve(&request, [10, 0, 0, 1].into()).await })
+                tokio::spawn(async move {
+                    router
+                        .resolve(&request, [10, 0, 0, 1].into())
+                        .await
+                        .map(Resolved::into_message)
+                })
             })
             .collect()
     }
@@ -1706,12 +1785,12 @@ upstream = "up"
             .collect();
 
         assert_eq!(upstream.calls(), 1);
-        let ids: Vec<u16> = replies.iter().map(Message::id).collect();
+        let ids: Vec<u16> = replies.iter().map(|reply| reply.id).collect();
         assert_eq!(ids, (1..=10).collect::<Vec<u16>>());
         for reply in &replies {
-            assert_eq!(reply.response_code(), ResponseCode::NoError);
-            assert_eq!(reply.answers().len(), 1);
-            assert_eq!(reply.queries()[0].name().to_string(), "Example.test.");
+            assert_eq!(reply.response_code, ResponseCode::NoError);
+            assert_eq!(reply.answers.len(), 1);
+            assert_eq!(reply.queries[0].name().to_string(), "Example.test.");
         }
 
         let records: Vec<QueryRecord> = records.try_iter().collect();
@@ -1848,8 +1927,9 @@ upstream = "check"
             let reply = router
                 .resolve(&request(id, "geo.test."), [10, 0, 0, 1].into())
                 .await
-                .unwrap();
-            assert_eq!(reply.answers().len(), 1);
+                .unwrap()
+                .into_message();
+            assert_eq!(reply.answers.len(), 1);
         }
 
         // The first answer's address has no known country, so the check asked again; the
@@ -1908,7 +1988,7 @@ upstream = "check"
         upstream.gate.add_permits(5);
 
         for result in finish(resolving).await {
-            assert_eq!(result.unwrap().response_code(), ResponseCode::NoError);
+            assert_eq!(result.unwrap().response_code, ResponseCode::NoError);
         }
         assert_eq!(upstream.calls(), 1);
     }
@@ -1923,7 +2003,7 @@ upstream = "check"
         upstream.gate.add_permits(5);
 
         for result in finish(resolving).await {
-            assert_eq!(result.unwrap().response_code(), ResponseCode::NoError);
+            assert_eq!(result.unwrap().response_code, ResponseCode::NoError);
         }
         assert_eq!(upstream.calls(), 5);
         assert!(records.try_iter().all(|r| !r.coalesced));
@@ -1942,7 +2022,12 @@ upstream = "check"
         dnssec_ok.set_edns(edns);
         let signed = {
             let router = router.clone();
-            tokio::spawn(async move { router.resolve(&dnssec_ok, [10, 0, 0, 1].into()).await })
+            tokio::spawn(async move {
+                router
+                    .resolve(&dnssec_ok, [10, 0, 0, 1].into())
+                    .await
+                    .map(Resolved::into_message)
+            })
         };
         run_until(|| upstream.calls() == 2).await;
         upstream.gate.add_permits(2);
@@ -2032,24 +2117,24 @@ upstream = "check"
         async fn query(&self, message: Message) -> Result<Message> {
             self.calls.lock().unwrap().push(self.label.clone());
             let mut response = message.clone();
-            response.set_message_type(hickory_proto::op::MessageType::Response);
+            response.metadata.message_type = hickory_proto::op::MessageType::Response;
             match self.script {
                 Script::Fail | Script::NotDns => anyhow::bail!("connection refused"),
                 Script::Hang => std::future::pending().await,
                 Script::Reply(rcode) => {
-                    response.set_response_code(rcode);
+                    response.metadata.response_code = rcode;
                     return Ok(response);
                 }
                 Script::ReplyWithoutZone => {
-                    response.take_queries();
-                    response.set_id(0);
+                    response.queries.clear();
+                    response.metadata.id = 0;
                     return Ok(response);
                 }
                 Script::AnswerAfter(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
                 Script::Answer => {}
             }
             response.add_answer(hickory_proto::rr::Record::from_rdata(
-                message.queries()[0].name().clone(),
+                message.queries[0].name().clone(),
                 300,
                 hickory_proto::rr::RData::A("93.184.215.14".parse().unwrap()),
             ));
@@ -2066,16 +2151,16 @@ upstream = "check"
                 Script::NotDns => Ok(b"<html>Sign in to continue</html>".to_vec()),
                 Script::Reply(rcode) => {
                     let mut reply = Message::from_vec(&wire)?;
-                    reply.set_message_type(hickory_proto::op::MessageType::Response);
+                    reply.metadata.message_type = hickory_proto::op::MessageType::Response;
                     reply.set_edns(Edns::new());
-                    reply.set_response_code(rcode);
+                    reply.metadata.response_code = rcode;
                     Ok(reply.to_vec()?)
                 }
                 Script::ReplyWithoutZone => {
                     let mut reply = Message::from_vec(&wire)?;
-                    reply.set_message_type(hickory_proto::op::MessageType::Response);
-                    reply.take_queries();
-                    reply.set_id(0);
+                    reply.metadata.message_type = hickory_proto::op::MessageType::Response;
+                    reply.queries.clear();
+                    reply.metadata.id = 0;
                     Ok(reply.to_vec()?)
                 }
                 _ => {
@@ -2177,7 +2262,7 @@ url = "https://c.invalid/dns-query"
         let result = router
             .resolve(&request(1, name), [10, 0, 0, 1].into())
             .await
-            .map(|reply| reply.response_code())
+            .map(|reply| reply.into_message().response_code)
             .map_err(|e| format!("{e:#}"));
         let record = records.try_recv().unwrap();
         (result, Arc::unwrap_or_clone(record.route.unwrap()))
@@ -2304,7 +2389,7 @@ url = "https://c.invalid/dns-query"
 
     fn update(id: u16, zone: &str) -> Message {
         let mut update = request(id, zone);
-        update.set_op_code(OpCode::Update);
+        update.metadata.op_code = OpCode::Update;
         update
     }
 
@@ -2349,19 +2434,14 @@ url = "https://c.invalid/dns-query"
     async fn test_a_message_with_no_zone_gets_notimp_or_formerr_and_goes_nowhere() {
         let config = order_config(["", "", ""], RULE_A_B);
         let (router, log, _records) = scripted_router(&config, &[]);
-        let mut dso = Message::new();
-        dso.set_id(9).set_op_code(OpCode::Unknown(6));
+        let dso = Message::new(9, MessageType::Query, OpCode::Unknown(6));
 
         let reply = Message::from_vec(&relay(&router, &dso).await.unwrap()).unwrap();
 
-        assert_eq!(
-            (reply.id(), reply.response_code()),
-            (9, ResponseCode::NotImp)
-        );
-        let mut update = Message::new();
-        update.set_op_code(OpCode::Update);
+        assert_eq!((reply.id, reply.response_code), (9, ResponseCode::NotImp));
+        let update = Message::new(0, MessageType::Query, OpCode::Update);
         let reply = Message::from_vec(&relay(&router, &update).await.unwrap()).unwrap();
-        assert_eq!(reply.response_code(), ResponseCode::FormErr);
+        assert_eq!(reply.response_code, ResponseCode::FormErr);
         assert!(calls(&log).is_empty());
     }
 
@@ -2373,7 +2453,7 @@ url = "https://c.invalid/dns-query"
         let reply = relay(&router, &update(7, "x.rule.test.")).await.unwrap();
 
         let reply = Message::from_vec(&reply).unwrap();
-        assert_eq!((reply.id(), reply.queries().len()), (7, 0));
+        assert_eq!((reply.id, reply.queries.len()), (7, 0));
     }
 
     #[tokio::test]
@@ -2519,5 +2599,218 @@ url = "https://c.invalid/dns-query"
         assert_eq!(result, Ok(ResponseCode::NoError));
         assert_eq!(calls(&log), ["b@direct"]);
         assert_eq!(route.passed_over.as_deref(), Some("a: rate limited"));
+    }
+
+    #[tokio::test]
+    async fn test_different_domains_on_same_route_share_one_route_record() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, true, None);
+        upstream.gate.add_permits(2);
+
+        router
+            .resolve(&request(1, "one.test."), [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+        router
+            .resolve(&request(2, "two.test."), [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+        // Follow-up cache hits should also keep sharing the same RouteRecord
+        router
+            .resolve(&request(3, "two.test."), [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+
+        let records: Vec<QueryRecord> = records.try_iter().collect();
+        assert_eq!(records.len(), 3);
+        let r0 = records[0].route.as_ref().unwrap();
+        let r1 = records[1].route.as_ref().unwrap();
+        let r2 = records[2].route.as_ref().unwrap();
+        assert!(Arc::ptr_eq(r0, r1));
+        assert!(Arc::ptr_eq(r0, r2));
+    }
+
+    #[tokio::test]
+    async fn test_cache_hit_returns_wire_bytes_with_patched_id_and_question_case() {
+        let upstream = GatedUpstream::new(false);
+        let (router, _records) = gated_router(&upstream, true, None);
+        upstream.gate.add_permits(1);
+
+        let first = router
+            .resolve(&request(1, "hit.test."), [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+        assert!(matches!(first, Resolved::Message(_)));
+
+        let second = router
+            .resolve(&request(222, "HiT.TeSt."), [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+        let Resolved::Wire(bytes) = second else {
+            panic!("expected cache hit to return pre-encoded wire bytes");
+        };
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(reply.id, 222);
+        assert_eq!(reply.queries[0].name().to_string(), "HiT.TeSt.");
+        assert_eq!(reply.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_coalesced_follower_of_cached_leader_gets_its_own_id_and_question_case() {
+        let upstream = GatedUpstream::new(false);
+        let (router, records) = gated_router(&upstream, true, None);
+        upstream.gate.add_permits(1);
+
+        // Populate the cache first
+        let first_req = request(1, "race.test.");
+        router
+            .resolve(&first_req, [10, 0, 0, 1].into())
+            .await
+            .unwrap();
+        let _ = records.try_recv().unwrap();
+
+        let key = router.cache.key(&first_req).unwrap();
+        let hit = router
+            .cache
+            .look_again(&key, &request(11, "race.test."))
+            .await
+            .unwrap();
+
+        // Simulate a follower joining while a leading query publishes that cached hit
+        let mut leading = joined_lead(router.join_in_flight(Some(key)));
+        let follower = {
+            let router = router.clone();
+            let req = request(77, "RaCe.TeSt.");
+            tokio::spawn(async move {
+                let Joined::Follow(outcome) = router.join_in_flight(router.cache.key(&req)) else {
+                    panic!("expected follower");
+                };
+                let Some(Forwarded::Answered {
+                    response: ForwardedResponse::Cached(cached),
+                    ..
+                }) = leader_outcome(outcome).await
+                else {
+                    panic!("expected cached outcome");
+                };
+                let rcode = cached.rcode();
+                (cached.retarget(&req), rcode)
+            })
+        };
+        tokio::task::yield_now().await;
+
+        leading.finish(|| Forwarded::Answered {
+            by: AnsweredBy::Cache { stale: hit.stale },
+            route: hit.route.clone(),
+            response: ForwardedResponse::Cached(hit.wire.clone()),
+            answers: hit.answers.clone(),
+        });
+
+        let (bytes, rcode) = follower.await.unwrap();
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(rcode, ResponseCode::NoError);
+        assert_eq!(reply.id, 77);
+        assert_eq!(reply.queries[0].name().to_string(), "RaCe.TeSt.");
+        assert_eq!(reply.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_load_domain_lists_shares_overlapping_categories_and_skips_unrequested() {
+        use crate::domain_list::{DomainType, ProtoDomain, ProtoGeoSite};
+        use prost::Message as _;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "resolute-router-domain-lists-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let proto_domain = |domain_type: DomainType, value: &str| ProtoDomain {
+            domain_type: domain_type as i32,
+            value: value.to_string(),
+            attribute: Vec::new(),
+        };
+        let encode_ld = |out: &mut Vec<u8>, tag: u32, payload: &[u8]| {
+            prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
+            prost::encoding::encode_varint(payload.len() as u64, out);
+            out.extend_from_slice(payload);
+        };
+
+        let cn = ProtoGeoSite {
+            country_code: "CN".to_string(),
+            domain: vec![
+                proto_domain(DomainType::Full, "Exact.CN"),
+                proto_domain(DomainType::Domain, "baidu.com"),
+            ],
+        };
+        let google = ProtoGeoSite {
+            country_code: "Google".to_string(),
+            domain: vec![proto_domain(DomainType::Domain, "google.com")],
+        };
+        let apple = ProtoGeoSite {
+            country_code: "Apple".to_string(),
+            domain: vec![proto_domain(DomainType::Domain, "apple.com")],
+        };
+
+        // Unrequested category carrying invalid UTF-8 inside field 2 proves skipped categories
+        // are not decoded.
+        let mut unwanted = Vec::new();
+        encode_ld(&mut unwanted, 1, b"UNWANTED");
+        encode_ld(&mut unwanted, 2, &[0x12, 0x02, 0xFF, 0xFE]);
+
+        let mut raw = Vec::new();
+        encode_ld(&mut raw, 1, &unwanted);
+        encode_ld(&mut raw, 1, &cn.encode_to_vec());
+        encode_ld(&mut raw, 1, &google.encode_to_vec());
+        encode_ld(&mut raw, 1, &apple.encode_to_vec());
+        std::fs::write(dir.0.join("dlc.dat"), &raw).unwrap();
+
+        let mut config = Config::parse(
+            r#"
+[server]
+listen = "127.0.0.1:5353"
+
+[geoip]
+path = "/unused.mmdb"
+
+[upstreams.up]
+type = "doh"
+url = "https://upstream.invalid/dns-query"
+
+[[rules]]
+domain_list = ["CN", "google"]
+upstream = "up"
+
+[[rules]]
+domain_list = ["cn", "apple", "missing"]
+upstream = "up"
+
+[[rules]]
+domain = ["inline.test"]
+upstream = "up"
+
+[default]
+upstream = "up"
+"#,
+        )
+        .unwrap();
+        config.domain_list.url = "http://127.0.0.1:1/unused-dlc.dat".to_string();
+        config.domain_list.cache_dir = Some(dir.0.to_string_lossy().into_owned());
+        config.domain_list.update_interval_hours = 0;
+
+        let lists = load_domain_lists(&config).await;
+        assert_eq!(lists.len(), 3);
+        assert_eq!(lists[0].domains, vec!["exact.cn"]);
+        assert_eq!(lists[0].domain_suffixes, vec!["baidu.com", "google.com"]);
+        assert_eq!(lists[1].domains, vec!["exact.cn"]);
+        assert_eq!(lists[1].domain_suffixes, vec!["baidu.com", "apple.com"]);
+        assert!(lists[2].is_empty());
     }
 }

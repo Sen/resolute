@@ -7,12 +7,13 @@
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
-use hickory_proto::rr::{DNSClass, Record, RecordType};
+use hickory_proto::rr::{DNSClass, Name, Record, RecordType};
 use moka::Expiry;
 use moka::future::Cache;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
@@ -46,10 +47,29 @@ impl CacheKey {
     }
 }
 
-/// A cached upstream response and when it was stored
+/// Location and original TTL of one non-OPT resource record in a cached wire message.
+#[derive(Debug, Clone, Copy)]
+struct TtlField {
+    /// Byte offset of the 4-byte big-endian TTL in `wire`
+    offset: u16,
+    /// True for records in the answer section, false for authority/additional
+    is_answer: bool,
+    /// Original TTL when the response was stored
+    orig_ttl: u32,
+}
+
+/// A cached upstream response stored as pre-encoded DNS wire bytes.
 #[derive(Debug)]
 struct CachedResponse {
-    response: Message,
+    /// Encoded DNS response wire bytes
+    wire: Box<[u8]>,
+    /// Byte offsets and original TTLs of every non-OPT RR in `wire`
+    ttl_fields: Box<[TtlField]>,
+    /// Byte length of Question 0's uncompressed QNAME starting at byte 12, or 0 if the
+    /// stored response does not have a single uncompressed question
+    qname_len: u16,
+    /// Full response code (including EDNS extended bits), for logging without re-parsing
+    rcode: ResponseCode,
     /// The response's addresses as the router logs them; they cannot change while cached
     answers: Arc<str>,
     /// How the query that got the response was routed
@@ -62,43 +82,158 @@ struct CachedResponse {
 }
 
 /// What an entry costs beyond the sizes `entry_bytes` adds up: moka's bookkeeping (its
-/// hash table slot, order queue and timer nodes) and the allocator's rounding. Calibrated
-/// against a measured run: 10,000 cached names with two A records each raised the release
-/// build's RSS by about 12.1 MB (1,270 bytes per entry) more than with the cache off,
-/// while the other terms came to about 1,195 bytes per entry.
+/// hash table slot, order queue and timer nodes) and the allocator's rounding.
 const MOKA_ENTRY_OVERHEAD: usize = 80;
 
 /// Bytes of an `Arc`'s two reference counts, stored next to its value.
 const ARC_COUNTS: usize = 2 * size_of::<usize>();
 
-/// An estimate of the heap one cache entry holds: the key and its name, the response with
-/// its records and questions (names short enough to stay inline), the logged answers, the
-/// route with its strings, and moka's own bookkeeping.
-fn entry_bytes(key: &CacheKey, value: &CachedResponse) -> u64 {
-    let response = &value.response;
-    let records = size_of_val(response.answers())
-        + size_of_val(response.name_servers())
-        + size_of_val(response.additionals());
-    let route = &*value.route;
+/// Heap bytes owned by one `RouteRecord` allocation.
+fn route_record_bytes(route: &RouteRecord) -> usize {
     let route_strings = route.upstream.len()
         + [&route.matched, &route.proxy, &route.ecs, &route.passed_over]
             .into_iter()
             .flatten()
             .map(String::len)
             .sum::<usize>();
+    ARC_COUNTS + size_of::<RouteRecord>() + route_strings
+}
+
+/// An estimate of the heap one cache entry holds: the key and its name, the encoded wire
+/// message and its TTL patch table, the logged answers, and moka's own bookkeeping.
+/// Shared `RouteRecord` allocations are counted once in `DnsCache::memory`.
+fn entry_bytes(key: &CacheKey, value: &CachedResponse) -> u64 {
     let bytes = size_of::<CacheKey>()
         + key.name.capacity()
         + ARC_COUNTS
         + size_of::<CachedResponse>()
-        + records
-        + size_of_val(response.queries())
+        + value.wire.len()
+        + size_of_val(&*value.ttl_fields)
         + ARC_COUNTS
         + value.answers.len()
-        + ARC_COUNTS
-        + size_of::<RouteRecord>()
-        + route_strings
         + MOKA_ENTRY_OVERHEAD;
     bytes as u64
+}
+
+/// Deduplicates equal `RouteRecord` values with weak references so cache entries sharing
+/// a route share one `Arc<RouteRecord>` without keeping evicted routes alive.
+struct RouteInterner {
+    hasher: RandomState,
+    table: Mutex<InternTable>,
+}
+
+/// Minimum number of new interner bucket insertions between dead-entry sweeps.
+const ROUTE_SWEEP_MIN_THRESHOLD: usize = 256;
+
+struct InternTable {
+    buckets: HashMap<u64, RouteBucket>,
+    inserts_since_sweep: usize,
+    /// Fixed per sweep cycle so new inserts cannot push the threshold out ahead of the counter.
+    sweep_threshold: usize,
+}
+
+impl Default for InternTable {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            inserts_since_sweep: 0,
+            sweep_threshold: ROUTE_SWEEP_MIN_THRESHOLD,
+        }
+    }
+}
+
+enum RouteBucket {
+    One(Weak<RouteRecord>),
+    Many(Vec<Weak<RouteRecord>>),
+}
+
+impl RouteInterner {
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            table: Mutex::new(InternTable::default()),
+        }
+    }
+
+    fn hash(&self, route: &RouteRecord) -> u64 {
+        self.hasher.hash_one(route)
+    }
+
+    fn intern_with<T>(
+        &self,
+        route: T,
+        as_ref: impl Fn(&T) -> &RouteRecord,
+        into_arc: impl FnOnce(T) -> Arc<RouteRecord>,
+    ) -> Arc<RouteRecord> {
+        let hash = self.hash(as_ref(&route));
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let target = as_ref(&route);
+
+        if let Some(bucket) = table.buckets.get_mut(&hash) {
+            match bucket {
+                RouteBucket::One(weak) => {
+                    if let Some(existing) = weak.upgrade() {
+                        if *existing == *target {
+                            return existing;
+                        }
+                        let new_arc = into_arc(route);
+                        let prev = weak.clone();
+                        *bucket = RouteBucket::Many(vec![prev, Arc::downgrade(&new_arc)]);
+                        return new_arc;
+                    }
+                    let new_arc = into_arc(route);
+                    *weak = Arc::downgrade(&new_arc);
+                    return new_arc;
+                }
+                RouteBucket::Many(weaks) => {
+                    let mut i = 0;
+                    while i < weaks.len() {
+                        match weaks[i].upgrade() {
+                            Some(existing) if *existing == *target => return existing,
+                            Some(_) => i += 1,
+                            None => {
+                                weaks.swap_remove(i);
+                            }
+                        }
+                    }
+                    let new_arc = into_arc(route);
+                    weaks.push(Arc::downgrade(&new_arc));
+                    return new_arc;
+                }
+            }
+        }
+
+        // Sweep dead buckets periodically so churn of unique routes never grows unboundedly
+        table.inserts_since_sweep += 1;
+        if table.inserts_since_sweep >= table.sweep_threshold {
+            table.buckets.retain(|_, bucket| match bucket {
+                RouteBucket::One(w) => w.strong_count() > 0,
+                RouteBucket::Many(weaks) => {
+                    weaks.retain(|w| w.strong_count() > 0);
+                    !weaks.is_empty()
+                }
+            });
+            if table.buckets.capacity() > table.buckets.len().max(64) * 4 {
+                table.buckets.shrink_to_fit();
+            }
+            table.inserts_since_sweep = 0;
+            table.sweep_threshold = table.buckets.len().max(ROUTE_SWEEP_MIN_THRESHOLD);
+        }
+
+        let new_arc = into_arc(route);
+        table
+            .buckets
+            .insert(hash, RouteBucket::One(Arc::downgrade(&new_arc)));
+        new_arc
+    }
+
+    fn intern(&self, route: RouteRecord) -> Arc<RouteRecord> {
+        self.intern_with(route, |r| r, Arc::new)
+    }
+
+    fn intern_arc(&self, route: Arc<RouteRecord>) -> Arc<RouteRecord> {
+        self.intern_with(route, |r| r.as_ref(), |r| r)
+    }
 }
 
 /// Custom expiry policy that uses per-entry TTL
@@ -137,12 +272,51 @@ pub struct DnsCache {
     misses: AtomicU64,
     /// Keys with a background refresh running
     refreshing: Arc<Mutex<HashSet<CacheKey>>>,
+    /// Deduplicates identical `RouteRecord` allocations across entries
+    routes: RouteInterner,
+}
+
+/// Pre-encoded DNS reply wire bytes from the cache, paired with the metadata needed to
+/// log its response code or retarget it to a coalesced follower without re-parsing.
+#[derive(Debug, Clone)]
+pub struct CachedWire {
+    wire: Vec<u8>,
+    qname_len: u16,
+    rcode: ResponseCode,
+}
+
+impl CachedWire {
+    /// Full response code (including EDNS extended bits).
+    pub fn rcode(&self) -> ResponseCode {
+        self.rcode
+    }
+
+    /// Consume this cached reply and return its encoded DNS wire bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.wire
+    }
+
+    /// Re-target this cached wire reply to another `request` with the same cache key
+    /// (for coalesced followers sharing a leading query's cache hit).
+    pub fn retarget(mut self, request: &Message) -> Vec<u8> {
+        if patch_header_and_qname(&mut self.wire, self.qname_len, request) {
+            return self.wire;
+        }
+        if let Ok(message) = Message::from_vec(&self.wire)
+            && let Ok(encoded) = reply_to(message, request).to_vec()
+        {
+            return encoded;
+        }
+        patch_id_and_rd(&mut self.wire, request);
+        self.wire
+    }
 }
 
 /// A reply the cache answered with.
 #[derive(Debug)]
 pub struct CacheHit {
-    pub reply: Message,
+    /// Encoded DNS reply with ID, RD, AD (on stale), QNAME case, and TTLs patched
+    pub wire: CachedWire,
     /// The `answers` the response was stored with
     pub answers: Arc<str>,
     /// The `route` the response was stored with
@@ -199,6 +373,7 @@ impl DnsCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             refreshing: Arc::default(),
+            routes: RouteInterner::new(),
         }
     }
 
@@ -214,7 +389,13 @@ impl DnsCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             refreshing: Arc::default(),
+            routes: RouteInterner::new(),
         }
+    }
+
+    /// Return a shared `Arc<RouteRecord>` equal to `route`, reusing any live instance.
+    pub fn intern_route(&self, route: RouteRecord) -> Arc<RouteRecord> {
+        self.routes.intern(route)
     }
 
     /// Check if caching is enabled
@@ -270,8 +451,21 @@ impl DnsCache {
         let elapsed = now.saturating_duration_since(cached.stored_at);
         let ttl = Duration::from_secs(cached.ttl_secs.into());
         if elapsed < ttl {
+            let elapsed_secs = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
+            let remaining = cached.ttl_secs.saturating_sub(elapsed_secs);
             return Some(CacheHit {
-                reply: reply_from_cache(&cached.response, request, cached.ttl_secs, elapsed),
+                wire: CachedWire {
+                    wire: build_reply_wire(
+                        cached,
+                        request,
+                        PatchMode::Fresh {
+                            elapsed: elapsed_secs,
+                            remaining,
+                        },
+                    ),
+                    qname_len: cached.qname_len,
+                    rcode: cached.rcode,
+                },
                 answers: cached.answers.clone(),
                 route: cached.route.clone(),
                 stale: false,
@@ -282,7 +476,17 @@ impl DnsCache {
             return None;
         }
         Some(CacheHit {
-            reply: stale_reply(&cached.response, request, self.config.optimistic_answer_ttl),
+            wire: CachedWire {
+                wire: build_reply_wire(
+                    cached,
+                    request,
+                    PatchMode::Stale {
+                        answer_ttl: self.config.optimistic_answer_ttl,
+                    },
+                ),
+                qname_len: cached.qname_len,
+                rcode: cached.rcode,
+            },
             answers: cached.answers.clone(),
             route: cached.route.clone(),
             stale: true,
@@ -311,7 +515,7 @@ impl DnsCache {
         route: Arc<RouteRecord>,
     ) {
         let Some(ttl) = self.calculate_ttl(response) else {
-            trace!("Not caching {:?}: {:?}", key, response.response_code());
+            trace!("Not caching {:?}: {:?}", key, response.response_code);
             return;
         };
 
@@ -323,15 +527,32 @@ impl DnsCache {
             return;
         }
 
+        let wire = match response.to_vec() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                debug!("Not caching {:?}: failed to encode response: {}", key, e);
+                return;
+            }
+        };
+        let Some((qname_len, ttl_fields)) = parse_wire_layout(&wire) else {
+            debug!("Not caching {:?}: could not index wire layout", key);
+            return;
+        };
+
         trace!(
-            "Cached {:?} for {}s ({} records)",
+            "Cached {:?} for {}s ({} records, {} wire bytes)",
             key,
             ttl,
-            response.answers().len()
+            response.answers.len(),
+            wire.len()
         );
 
+        let route = self.routes.intern_arc(route);
         let cached = CachedResponse {
-            response: response.clone(),
+            wire: wire.into_boxed_slice(),
+            ttl_fields,
+            qname_len,
+            rcode: response.response_code,
             answers,
             route,
             stored_at: Instant::now(),
@@ -352,8 +573,8 @@ impl DnsCache {
     /// Only NOERROR and NXDOMAIN are cached; a SERVFAIL or REFUSED is a failure of this
     /// attempt, not an answer about the name.
     fn calculate_ttl(&self, response: &Message) -> Option<u32> {
-        match response.response_code() {
-            ResponseCode::NoError if !response.answers().is_empty() => {}
+        match response.response_code {
+            ResponseCode::NoError if !response.answers.is_empty() => {}
             // NXDOMAIN, or NOERROR with no answers (NODATA)
             ResponseCode::NoError | ResponseCode::NXDomain => {
                 return Some(self.config.negative_ttl);
@@ -362,12 +583,7 @@ impl DnsCache {
         }
 
         // Find minimum TTL from all answer records
-        let min_ttl = response
-            .answers()
-            .iter()
-            .map(|r| r.ttl())
-            .min()
-            .unwrap_or(0);
+        let min_ttl = response.answers.iter().map(|r| r.ttl).min().unwrap_or(0);
 
         // Clamp to configured range
         Some(min_ttl.clamp(self.config.min_ttl, self.config.max_ttl))
@@ -377,10 +593,10 @@ impl DnsCache {
     /// but a standard query with one question: an UPDATE or NOTIFY names a zone in that
     /// section, and two different ones must never share an answer.
     fn make_key(request: &Message) -> Option<CacheKey> {
-        let [query] = request.queries() else {
+        let [query] = request.queries.as_slice() else {
             return None;
         };
-        if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+        if request.message_type != MessageType::Query || request.op_code != OpCode::Query {
             return None;
         }
         Some(CacheKey {
@@ -388,12 +604,12 @@ impl DnsCache {
             query_type: query.query_type(),
             query_class: query.query_class(),
             dnssec_ok: request
-                .extensions()
+                .edns
                 .as_ref()
                 .is_some_and(|edns| edns.flags().dnssec_ok),
-            checking_disabled: request.checking_disabled(),
-            recursion_desired: request.recursion_desired(),
-            client_subnet: request.extensions().as_ref().and_then(|edns| {
+            checking_disabled: request.checking_disabled,
+            recursion_desired: request.recursion_desired,
+            client_subnet: request.edns.as_ref().and_then(|edns| {
                 match edns.option(EdnsCode::Subnet) {
                     Some(EdnsOption::Subnet(subnet)) => Some(*subnet),
                     _ => None,
@@ -403,11 +619,18 @@ impl DnsCache {
     }
 
     /// The number of entries and their estimated size in bytes (see `entry_bytes`).
+    /// Shared `RouteRecord` allocations are counted once.
     pub fn memory(&self) -> (u64, u64) {
+        let mut seen_routes = HashSet::new();
         self.cache
             .iter()
             .fold((0, 0), |(entries, bytes), (key, value)| {
-                (entries + 1, bytes + entry_bytes(&key, &value))
+                let route_bytes = if seen_routes.insert(Arc::as_ptr(&value.route) as usize) {
+                    route_record_bytes(&value.route) as u64
+                } else {
+                    0
+                };
+                (entries + 1, bytes + entry_bytes(&key, &value) + route_bytes)
             })
     }
 
@@ -422,48 +645,295 @@ impl DnsCache {
     }
 }
 
-/// Rebuild a cached response as the reply to `request`, `elapsed` after it was stored
-/// for `ttl_secs`.
-fn reply_from_cache(
-    cached: &Message,
-    request: &Message,
-    ttl_secs: u32,
-    elapsed: Duration,
-) -> Message {
-    let mut reply = reply_to(cached.clone(), request);
-    let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
-    let remaining = ttl_secs.saturating_sub(elapsed);
-    age(reply.answers_mut(), elapsed, remaining);
-    // Only the answers may be kept past their own TTLs: the entry's time does not cover
-    // the other sections' records, such as a 30s glue address next to a 3600s answer.
-    count_down(reply.name_servers_mut(), elapsed);
-    count_down(reply.additionals_mut(), elapsed);
-    reply
+#[derive(Clone, Copy)]
+enum PatchMode {
+    Fresh { elapsed: u32, remaining: u32 },
+    Stale { answer_ttl: u32 },
 }
 
-/// Rebuild an expired cached response as a stale reply to `request`, with every TTL
-/// set to `answer_ttl`. The AD flag is cleared: the upstream validated the records for
-/// their TTL, and their signatures may have expired since (RFC 4035 section 3.2.3).
-fn stale_reply(cached: &Message, request: &Message, answer_ttl: u32) -> Message {
-    let mut reply = reply_to(cached.clone(), request);
-    reply.set_authentic_data(false);
-    set_ttls(reply.answers_mut(), answer_ttl);
-    set_ttls(reply.name_servers_mut(), answer_ttl);
-    set_ttls(reply.additionals_mut(), answer_ttl);
-    reply
+/// DNS header bitmasks (RFC 1035 / RFC 4035).
+const HEADER_RD_BIT: u8 = 0x01;
+const HEADER_AD_BIT: u8 = 0x20;
+const OPT_RECORD_TYPE: u16 = 41;
+
+/// Walk an encoded DNS response packet to find Question 0's uncompressed QNAME length
+/// (at byte 12) and the byte offset + original TTL of every non-OPT resource record.
+fn parse_wire_layout(wire: &[u8]) -> Option<(u16, Box<[TtlField]>)> {
+    if wire.len() < 12 || wire.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]);
+    let ancount = u16::from_be_bytes([wire[6], wire[7]]);
+    let nscount = u16::from_be_bytes([wire[8], wire[9]]);
+    let arcount = u16::from_be_bytes([wire[10], wire[11]]);
+
+    let mut pos = 12usize;
+    let qname_len = if qdcount == 1 {
+        if let Some(len) = uncompressed_qname_len(wire) {
+            let next = 12usize.checked_add(usize::from(len))?.checked_add(4)?;
+            if next > wire.len() {
+                return None;
+            }
+            pos = next;
+            len
+        } else {
+            skip_name(wire, &mut pos)?;
+            pos = pos.checked_add(4)?;
+            if pos > wire.len() {
+                return None;
+            }
+            0
+        }
+    } else {
+        for _ in 0..qdcount {
+            skip_name(wire, &mut pos)?;
+            pos = pos.checked_add(4)?;
+            if pos > wire.len() {
+                return None;
+            }
+        }
+        0
+    };
+
+    let total_rrs = usize::from(ancount) + usize::from(nscount) + usize::from(arcount);
+    let mut ttl_fields = Vec::with_capacity(total_rrs);
+    for (count, is_answer) in [(ancount, true), (nscount, false), (arcount, false)] {
+        for _ in 0..count {
+            skip_name(wire, &mut pos)?;
+            let header_end = pos.checked_add(10)?;
+            if header_end > wire.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([wire[pos], wire[pos + 1]]);
+            let ttl_offset = pos + 4;
+            let orig_ttl = u32::from_be_bytes([
+                wire[ttl_offset],
+                wire[ttl_offset + 1],
+                wire[ttl_offset + 2],
+                wire[ttl_offset + 3],
+            ]);
+            let rdlength = u16::from_be_bytes([wire[pos + 8], wire[pos + 9]]);
+            let next = header_end.checked_add(usize::from(rdlength))?;
+            if next > wire.len() {
+                return None;
+            }
+            // OPT (type 41) carries extended rcode + EDNS version + flags in its TTL field
+            if rtype != OPT_RECORD_TYPE {
+                ttl_fields.push(TtlField {
+                    offset: u16::try_from(ttl_offset).ok()?,
+                    is_answer,
+                    orig_ttl,
+                });
+            }
+            pos = next;
+        }
+    }
+
+    Some((qname_len, ttl_fields.into_boxed_slice()))
+}
+
+/// Byte length of an uncompressed QNAME starting at byte 12 (including the trailing 0),
+/// or `None` if malformed or compressed.
+fn uncompressed_qname_len(wire: &[u8]) -> Option<u16> {
+    let mut pos = 12usize;
+    let mut labels = 0usize;
+    loop {
+        let len = *wire.get(pos)?;
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos += 1;
+        if len == 0 {
+            return u16::try_from(pos - 12).ok();
+        }
+        let label_len = usize::from(len);
+        pos = pos.checked_add(label_len)?;
+        if pos > wire.len() {
+            return None;
+        }
+        labels += 1;
+        if labels > 128 {
+            return None;
+        }
+    }
+}
+
+/// Advance `pos` past one DNS domain name (labels and/or a terminating compression pointer).
+fn skip_name(wire: &[u8], pos: &mut usize) -> Option<()> {
+    let mut labels = 0usize;
+    loop {
+        let len = *wire.get(*pos)?;
+        match len & 0xC0 {
+            0x00 => {
+                *pos += 1;
+                if len == 0 {
+                    return Some(());
+                }
+                let next = (*pos).checked_add(usize::from(len))?;
+                if next > wire.len() {
+                    return None;
+                }
+                *pos = next;
+                labels += 1;
+                if labels > 128 {
+                    return None;
+                }
+            }
+            0xC0 => {
+                let next = (*pos).checked_add(2)?;
+                if next > wire.len() {
+                    return None;
+                }
+                *pos = next;
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Encode `name` uncompressed into `buf`, returning its byte length (including the root 0).
+fn encode_uncompressed_name(name: &Name, buf: &mut [u8; 256]) -> Option<usize> {
+    let mut pos = 0usize;
+    for label in name.iter() {
+        if label.len() > 63 || pos + 1 + label.len() >= 255 {
+            return None;
+        }
+        buf[pos] = label.len() as u8;
+        pos += 1;
+        buf[pos..pos + label.len()].copy_from_slice(label);
+        pos += label.len();
+    }
+    buf[pos] = 0;
+    pos += 1;
+    Some(pos)
+}
+
+/// Patch the 16-bit DNS message ID and header RD bit in place.
+fn patch_id_and_rd(bytes: &mut [u8], request: &Message) {
+    if bytes.len() < 12 {
+        return;
+    }
+    bytes[0..2].copy_from_slice(&request.id.to_be_bytes());
+    if request.recursion_desired {
+        bytes[2] |= HEADER_RD_BIT;
+    } else {
+        bytes[2] &= !HEADER_RD_BIT;
+    }
+}
+
+/// Patch ID, RD flag, and Question 0's QNAME case in place when `bytes` has a matching
+/// uncompressed QNAME, QTYPE, and QCLASS at byte 12. Returns `false` if the caller must
+/// fall back to full message decoding/re-encoding.
+fn patch_header_and_qname(bytes: &mut [u8], qname_len: u16, request: &Message) -> bool {
+    if bytes.len() < 12 || qname_len == 0 {
+        return false;
+    }
+    let [query] = request.queries.as_slice() else {
+        return false;
+    };
+    let mut qname_buf = [0u8; 256];
+    let Some(len) = encode_uncompressed_name(query.name(), &mut qname_buf) else {
+        return false;
+    };
+    if len != usize::from(qname_len) {
+        return false;
+    }
+    let end = 12 + len;
+    let Some(question_tail) = bytes.get(end..end + 4) else {
+        return false;
+    };
+    let [qt0, qt1] = u16::from(query.query_type()).to_be_bytes();
+    let [qc0, qc1] = u16::from(query.query_class()).to_be_bytes();
+    if question_tail != [qt0, qt1, qc0, qc1] {
+        return false;
+    }
+    // Label length bytes are in 0..=63 (disjoint from ASCII letters), so case-insensitive
+    // byte equality guarantees identical label boundaries and preserves compression pointers.
+    let Some(stored_qname) = bytes.get_mut(12..end) else {
+        return false;
+    };
+    if !stored_qname.eq_ignore_ascii_case(&qname_buf[..len]) {
+        return false;
+    }
+    stored_qname.copy_from_slice(&qname_buf[..len]);
+    patch_id_and_rd(bytes, request);
+    true
+}
+
+/// Build a wire reply to `request` from `cached` by copying the stored bytes and patching
+/// header flags, Question 0's casing, and every non-OPT RR TTL in place.
+fn build_reply_wire(cached: &CachedResponse, request: &Message, mode: PatchMode) -> Vec<u8> {
+    let mut bytes = cached.wire.to_vec();
+    if patch_header_and_qname(&mut bytes, cached.qname_len, request) {
+        match mode {
+            PatchMode::Fresh { elapsed, remaining } => {
+                for field in &cached.ttl_fields {
+                    let ttl = if field.is_answer {
+                        field.orig_ttl.saturating_sub(elapsed).max(remaining)
+                    } else {
+                        field.orig_ttl.saturating_sub(elapsed)
+                    };
+                    let start = usize::from(field.offset);
+                    if let Some(slot) = bytes.get_mut(start..start + 4) {
+                        slot.copy_from_slice(&ttl.to_be_bytes());
+                    }
+                }
+            }
+            PatchMode::Stale { answer_ttl } => {
+                // Clear AD: the upstream validated the records for their TTL, and their
+                // signatures may have expired since (RFC 4035 section 3.2.3).
+                bytes[3] &= !HEADER_AD_BIT;
+                let ttl_bytes = answer_ttl.to_be_bytes();
+                for field in &cached.ttl_fields {
+                    let start = usize::from(field.offset);
+                    if let Some(slot) = bytes.get_mut(start..start + 4) {
+                        slot.copy_from_slice(&ttl_bytes);
+                    }
+                }
+            }
+        }
+        return bytes;
+    }
+
+    // Fallback for unusual upstream responses (e.g. empty question section)
+    if let Ok(message) = Message::from_vec(&bytes) {
+        let mut reply = reply_to(message, request);
+        match mode {
+            PatchMode::Fresh { elapsed, remaining } => {
+                age(&mut reply.answers, elapsed, remaining);
+                count_down(&mut reply.authorities, elapsed);
+                count_down(&mut reply.additionals, elapsed);
+            }
+            PatchMode::Stale { answer_ttl } => {
+                reply.metadata.authentic_data = false;
+                set_ttls(&mut reply.answers, answer_ttl);
+                set_ttls(&mut reply.authorities, answer_ttl);
+                set_ttls(&mut reply.additionals, answer_ttl);
+            }
+        }
+        if let Ok(encoded) = reply.to_vec() {
+            return encoded;
+        }
+    }
+    patch_id_and_rd(&mut bytes, request);
+    if bytes.len() >= 12 && matches!(mode, PatchMode::Stale { .. }) {
+        bytes[3] &= !HEADER_AD_BIT;
+    }
+    bytes
 }
 
 /// `reply` with `request`'s ID, RD flag, and question.
 pub fn reply_to(mut reply: Message, request: &Message) -> Message {
-    reply.set_id(request.id());
-    reply.set_recursion_desired(request.recursion_desired());
-    *reply.queries_mut() = request.queries().to_vec();
+    reply.metadata.id = request.id;
+    reply.metadata.recursion_desired = request.recursion_desired;
+    reply.queries.clone_from(&request.queries);
     reply
 }
 
 fn set_ttls(records: &mut [Record], ttl: u32) {
     for record in records {
-        record.set_ttl(ttl);
+        record.ttl = ttl;
     }
 }
 
@@ -471,14 +941,14 @@ fn set_ttls(records: &mut [Record], ttl: u32) {
 /// left in the cache: `min_ttl` can keep an entry longer than its answers' own TTLs.
 fn age(records: &mut [Record], elapsed: u32, remaining: u32) {
     for record in records {
-        record.set_ttl(record.ttl().saturating_sub(elapsed).max(remaining));
+        record.ttl = record.ttl.saturating_sub(elapsed).max(remaining);
     }
 }
 
 /// Reduce each record's TTL by `elapsed`.
 fn count_down(records: &mut [Record], elapsed: u32) {
     for record in records {
-        record.set_ttl(record.ttl().saturating_sub(elapsed));
+        record.ttl = record.ttl.saturating_sub(elapsed);
     }
 }
 
@@ -563,24 +1033,21 @@ mod tests {
     }
 
     fn request(id: u16, name: &str, query_type: RecordType) -> Message {
-        let mut request = Message::new();
-        request.set_id(id).set_recursion_desired(true);
-        request.add_query(Query::query(Name::from_str(name).unwrap(), query_type));
+        let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), query_type));
         request
     }
 
     /// The upstream's reply to `request`: one A record with `ttl`, or no answers.
     fn response(request: &Message, rcode: ResponseCode, ttl: Option<u32>) -> Message {
-        let mut response = Message::new();
-        response
-            .set_id(request.id())
-            .set_message_type(MessageType::Response)
-            .set_recursion_desired(true)
-            .set_recursion_available(true)
-            .set_response_code(rcode);
-        response.add_queries(request.queries().to_vec());
+        let mut response = Message::response(request.id, OpCode::Query);
+        response.metadata.recursion_desired = true;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = rcode;
+        response.add_queries(request.queries.clone());
         if let Some(ttl) = ttl {
-            let name = request.queries()[0].name().clone();
+            let name = request.queries[0].name().clone();
             response.add_answer(Record::from_rdata(
                 name,
                 ttl,
@@ -641,6 +1108,12 @@ mod tests {
         assert_eq!(stats.misses, 2);
     }
 
+    fn decode(hit: &CacheHit) -> Message {
+        let message = Message::from_vec(&hit.wire.wire).expect("cached wire bytes must parse");
+        assert_eq!(message.response_code, hit.wire.rcode());
+        message
+    }
+
     #[tokio::test]
     async fn test_cached_reply_has_the_shape_of_a_fresh_reply_to_the_new_request() {
         let cache = DnsCache::new(config());
@@ -649,45 +1122,55 @@ mod tests {
         store(&cache, &first, &fresh).await;
 
         let second = request(4242, "Example.COM.", RecordType::A);
-        let cached = lookup(&cache, &second).await.unwrap().reply;
+        let hit = lookup(&cache, &second).await.unwrap();
+        let cached = decode(&hit);
 
-        assert_eq!(cached.id(), 4242);
-        assert_eq!(cached.queries(), second.queries());
-        assert_eq!(cached.message_type(), MessageType::Response);
-        assert!(cached.recursion_desired());
-        assert!(cached.recursion_available());
-        assert_eq!(cached.answers(), fresh.answers());
+        assert_eq!(cached.id, 4242);
+        assert_eq!(cached.queries, second.queries);
+        assert_eq!(cached.queries[0].name().to_string(), "Example.COM.");
+        assert_eq!(cached.message_type, MessageType::Response);
+        assert!(cached.recursion_desired);
+        assert!(cached.recursion_available);
+        assert_eq!(cached.answers, fresh.answers);
     }
 
-    #[test]
-    fn test_cached_reply_ttls_count_down() {
+    #[tokio::test]
+    async fn test_cached_reply_ttls_count_down() {
+        let cache = DnsCache::new(config());
         let first = request(1, "example.com.", RecordType::A);
         let stored = response(&first, ResponseCode::NoError, Some(300));
+        store(&cache, &first, &stored).await;
 
-        let reply = reply_from_cache(&stored, &first, 300, Duration::from_secs(100));
-        assert_eq!(reply.answers()[0].ttl(), 200);
+        let reply = decode(&lookup_at(&cache, &first, later(100)).await.unwrap());
+        assert_eq!(reply.answers[0].ttl, 200);
 
-        let reply = reply_from_cache(&stored, &first, 300, Duration::from_secs(1000));
-        assert_eq!(reply.answers()[0].ttl(), 0);
+        let reply = decode(&lookup_at(&cache, &first, later(299)).await.unwrap());
+        assert_eq!(reply.answers[0].ttl, 1);
     }
 
-    #[test]
-    fn test_cached_reply_ttls_last_as_long_as_the_entry() {
+    #[tokio::test]
+    async fn test_cached_reply_ttls_last_as_long_as_the_entry() {
         // A 42s record kept for min_ttl = 60s must not be served with TTL 0 after 42s.
+        let cache = DnsCache::new(CacheConfig {
+            min_ttl: 60,
+            ..config()
+        });
         let first = request(1, "example.com.", RecordType::A);
         let stored = response(&first, ResponseCode::NoError, Some(42));
+        store(&cache, &first, &stored).await;
 
-        let reply = reply_from_cache(&stored, &first, 60, Duration::from_secs(10));
-        assert_eq!(reply.answers()[0].ttl(), 50);
+        let reply = decode(&lookup_at(&cache, &first, later(10)).await.unwrap());
+        assert_eq!(reply.answers[0].ttl, 50);
 
-        let reply = reply_from_cache(&stored, &first, 60, Duration::from_secs(54));
-        assert_eq!(reply.answers()[0].ttl(), 6);
+        let reply = decode(&lookup_at(&cache, &first, later(54)).await.unwrap());
+        assert_eq!(reply.answers[0].ttl, 6);
     }
 
-    #[test]
-    fn test_cached_reply_keeps_other_sections_within_their_own_ttls() {
+    #[tokio::test]
+    async fn test_cached_reply_keeps_other_sections_within_their_own_ttls() {
         // The entry's time comes from the answers; a 30s glue record next to a 3600s
         // answer must not be served for longer than its own 30s.
+        let cache = DnsCache::new(config());
         let first = request(1, "example.com.", RecordType::A);
         let mut stored = response(&first, ResponseCode::NoError, Some(3600));
         let glue = Record::from_rdata(
@@ -695,20 +1178,25 @@ mod tests {
             30,
             RData::A(Ipv4Addr::new(5, 6, 7, 8).into()),
         );
-        stored.add_name_server(glue.clone());
+        stored.add_authority(glue.clone());
         stored.add_additional(glue);
+        store(&cache, &first, &stored).await;
 
-        let ttls = |elapsed| {
-            let reply = reply_from_cache(&stored, &first, 3600, Duration::from_secs(elapsed));
-            (
-                reply.answers()[0].ttl(),
-                reply.name_servers()[0].ttl(),
-                reply.additionals()[0].ttl(),
-            )
-        };
-        assert_eq!(ttls(0), (3600, 30, 30));
-        assert_eq!(ttls(10), (3590, 20, 20));
-        assert_eq!(ttls(100), (3500, 0, 0));
+        for (elapsed, expected) in [
+            (0, (3600, 30, 30)),
+            (10, (3590, 20, 20)),
+            (100, (3500, 0, 0)),
+        ] {
+            let reply = decode(&lookup_at(&cache, &first, later(elapsed)).await.unwrap());
+            assert_eq!(
+                (
+                    reply.answers[0].ttl,
+                    reply.authorities[0].ttl,
+                    reply.additionals[0].ttl,
+                ),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -722,8 +1210,8 @@ mod tests {
             &response(&missing, ResponseCode::NXDomain, None),
         )
         .await;
-        let cached = lookup(&cache, &missing).await.unwrap().reply;
-        assert_eq!(cached.response_code(), ResponseCode::NXDomain);
+        let cached = decode(&lookup(&cache, &missing).await.unwrap());
+        assert_eq!(cached.response_code, ResponseCode::NXDomain);
 
         let broken = request(2, "broken.test.", RecordType::A);
         store(
@@ -794,19 +1282,21 @@ mod tests {
             .await;
 
         let hit = lookup_at(&cache, &first, later(100)).await.unwrap();
+        let reply = decode(&hit);
         assert!(!hit.stale);
-        assert_eq!(hit.reply.answers()[0].ttl(), 200);
+        assert_eq!(reply.answers[0].ttl, 200);
         assert_eq!(&*hit.answers, "192.0.2.1(US)");
         assert_eq!(hit.route, route);
 
         let second = request(7, "example.com.", RecordType::A);
         let hit = lookup_at(&cache, &second, later(301)).await.unwrap();
+        let reply = decode(&hit);
         assert!(hit.stale);
         assert_eq!(&*hit.answers, "192.0.2.1(US)");
         assert_eq!(hit.route, route);
-        assert_eq!(hit.reply.id(), 7);
-        assert_eq!(hit.reply.answers()[0].ttl(), 30);
-        assert_eq!(hit.reply.answers()[0].data(), fresh.answers()[0].data());
+        assert_eq!(reply.id, 7);
+        assert_eq!(reply.answers[0].ttl, 30);
+        assert_eq!(reply.answers[0].data, fresh.answers[0].data);
     }
 
     #[tokio::test]
@@ -823,7 +1313,8 @@ mod tests {
         // negative_ttl is 60
         let hit = lookup_at(&cache, &missing, later(61)).await.unwrap();
         assert!(hit.stale);
-        assert_eq!(hit.reply.response_code(), ResponseCode::NXDomain);
+        assert_eq!(hit.wire.rcode(), ResponseCode::NXDomain);
+        assert_eq!(decode(&hit).response_code, ResponseCode::NXDomain);
     }
 
     #[tokio::test]
@@ -869,14 +1360,14 @@ mod tests {
         let cache = DnsCache::new(optimistic());
         let first = request(1, "example.com.", RecordType::A);
         let mut validated = response(&first, ResponseCode::NoError, Some(300));
-        validated.set_authentic_data(true);
+        validated.metadata.authentic_data = true;
         store(&cache, &first, &validated).await;
 
         let fresh = lookup_at(&cache, &first, later(100)).await.unwrap();
-        assert!(fresh.reply.authentic_data());
+        assert!(decode(&fresh).authentic_data);
         let stale = lookup_at(&cache, &first, later(301)).await.unwrap();
         assert!(stale.stale);
-        assert!(!stale.reply.authentic_data());
+        assert!(!decode(&stale).authentic_data);
     }
 
     #[tokio::test]
@@ -968,15 +1459,15 @@ mod tests {
         assert!(lookup(&cache, &dnssec_ok).await.is_none());
 
         let mut checking_disabled = request(3, "example.com.", RecordType::A);
-        checking_disabled.set_checking_disabled(true);
+        checking_disabled.metadata.checking_disabled = true;
         assert!(lookup(&cache, &checking_disabled).await.is_none());
 
         let mut chaos = request(4, "example.com.", RecordType::A);
-        chaos.queries_mut()[0].set_query_class(DNSClass::CH);
+        chaos.queries[0].set_query_class(DNSClass::CH);
         assert!(lookup(&cache, &chaos).await.is_none());
 
         let mut no_recursion = request(5, "example.com.", RecordType::A);
-        no_recursion.set_recursion_desired(false);
+        no_recursion.metadata.recursion_desired = false;
         assert!(lookup(&cache, &no_recursion).await.is_none());
 
         // EDNS without the DO bit asks the same question as no EDNS at all
@@ -1031,7 +1522,7 @@ mod tests {
         let cache = DnsCache::new(config());
         // An UPDATE's zone section looks like a question for the zone's SOA
         let mut update = request(1, "example.com.", RecordType::SOA);
-        update.set_op_code(OpCode::Update);
+        update.metadata.op_code = OpCode::Update;
         store(
             &cache,
             &update,
@@ -1073,5 +1564,285 @@ mod tests {
 
         drop(refresh);
         assert!(cache.start_refresh(&a).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cached_wire_reply_preserves_edns_opt_flags_on_fresh_and_stale_hits() {
+        let cache = DnsCache::new(optimistic());
+        let mut req = request(1, "signed.example.", RecordType::A);
+        let mut req_edns = Edns::new();
+        req_edns.set_dnssec_ok(true);
+        req.set_edns(req_edns);
+
+        let mut stored = response(&req, ResponseCode::NoError, Some(300));
+        stored.metadata.authentic_data = true;
+        let glue = Record::from_rdata(
+            Name::from_str("ns1.signed.example.").unwrap(),
+            120,
+            RData::A(Ipv4Addr::new(10, 0, 0, 53).into()),
+        );
+        stored.add_authority(glue.clone());
+        stored.add_additional(glue);
+        let mut resp_edns = Edns::new();
+        resp_edns.set_dnssec_ok(true);
+        resp_edns.set_max_payload(1232);
+        resp_edns
+            .options_mut()
+            .insert(EdnsOption::Unknown(10, vec![1, 2, 3, 4]));
+        stored.set_edns(resp_edns);
+
+        store(&cache, &req, &stored).await;
+
+        let fresh = decode(&lookup_at(&cache, &req, later(50)).await.unwrap());
+        assert_eq!(fresh.answers[0].ttl, 250);
+        assert_eq!(fresh.authorities[0].ttl, 70);
+        assert_eq!(fresh.additionals[0].ttl, 70);
+        let fresh_edns = fresh.edns.as_ref().expect("OPT must survive fresh hit");
+        assert!(fresh_edns.flags().dnssec_ok);
+        assert_eq!(fresh_edns.max_payload(), 1232);
+        assert_eq!(fresh_edns.version(), 0);
+        assert_eq!(fresh.response_code, ResponseCode::NoError);
+        assert!(fresh_edns.option(EdnsCode::Cookie).is_some());
+
+        let stale = decode(&lookup_at(&cache, &req, later(301)).await.unwrap());
+        assert!(!stale.authentic_data);
+        assert_eq!(stale.answers[0].ttl, 30);
+        assert_eq!(stale.authorities[0].ttl, 30);
+        assert_eq!(stale.additionals[0].ttl, 30);
+        let stale_edns = stale.edns.as_ref().expect("OPT must survive stale hit");
+        assert!(stale_edns.flags().dnssec_ok);
+        assert_eq!(stale_edns.max_payload(), 1232);
+        assert_eq!(stale_edns.version(), 0);
+        assert_eq!(stale.response_code, ResponseCode::NoError);
+        assert!(stale_edns.option(EdnsCode::Cookie).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cached_wire_reply_echoes_client_question_case_with_compressed_answers() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "www.example.com.", RecordType::A);
+        let mut stored = response(&first, ResponseCode::NoError, None);
+        stored.add_answer(Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            300,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                Name::from_str("cdn.example.com.").unwrap(),
+            )),
+        ));
+        stored.add_answer(Record::from_rdata(
+            Name::from_str("cdn.example.com.").unwrap(),
+            300,
+            RData::A(Ipv4Addr::new(93, 184, 216, 34).into()),
+        ));
+        store(&cache, &first, &stored).await;
+
+        let second = request(99, "WwW.ExAmPlE.cOm.", RecordType::A);
+        let reply = decode(&lookup(&cache, &second).await.unwrap());
+        assert_eq!(reply.id, 99);
+        assert_eq!(reply.queries[0].name().to_string(), "WwW.ExAmPlE.cOm.");
+        assert_eq!(reply.answers.len(), 2);
+        assert_eq!(
+            reply.answers[1].data,
+            RData::A(Ipv4Addr::new(93, 184, 216, 34).into())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_wire_reply_handles_response_without_question_section() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "example.com.", RecordType::A);
+        let mut stored = response(&first, ResponseCode::NoError, Some(300));
+        stored.queries.clear();
+        store(&cache, &first, &stored).await;
+
+        let second = request(55, "Example.COM.", RecordType::A);
+        let reply = decode(&lookup_at(&cache, &second, later(40)).await.unwrap());
+        assert_eq!(reply.id, 55);
+        assert_eq!(reply.queries[0].name().to_string(), "Example.COM.");
+        assert_eq!(reply.answers[0].ttl, 260);
+    }
+
+    #[tokio::test]
+    async fn test_cached_wire_reply_falls_back_on_mismatched_qtype_or_qclass() {
+        let cache = DnsCache::new(config());
+        let first = request(1, "example.com.", RecordType::A);
+
+        // Upstream returned a response whose Question 0 has the wrong QTYPE.
+        let mut wrong_qtype = response(&first, ResponseCode::NoError, Some(300));
+        wrong_qtype.queries[0].set_query_type(RecordType::AAAA);
+        let mut raw = wrong_qtype.to_vec().unwrap();
+        let (qname_len, _) = parse_wire_layout(&raw).unwrap();
+        assert!(!patch_header_and_qname(&mut raw, qname_len, &first));
+
+        store(&cache, &first, &wrong_qtype).await;
+        let second = request(77, "Example.COM.", RecordType::A);
+        let hit = lookup_at(&cache, &second, later(30)).await.unwrap();
+        let reply = decode(&hit);
+        assert_eq!(reply.id, 77);
+        assert_eq!(reply.queries[0].name().to_string(), "Example.COM.");
+        assert_eq!(reply.queries[0].query_type(), RecordType::A);
+        assert_eq!(reply.queries[0].query_class(), DNSClass::IN);
+        assert_eq!(reply.answers[0].ttl, 270);
+
+        // Upstream returned a response whose Question 0 has the wrong QCLASS.
+        let mut wrong_qclass = response(&first, ResponseCode::NoError, Some(300));
+        wrong_qclass.queries[0].set_query_class(DNSClass::CH);
+        let mut raw = wrong_qclass.to_vec().unwrap();
+        let (qname_len, _) = parse_wire_layout(&raw).unwrap();
+        assert!(!patch_header_and_qname(&mut raw, qname_len, &first));
+
+        store(&cache, &first, &wrong_qclass).await;
+        let third = request(88, "EXAMPLE.com.", RecordType::A);
+        let hit = lookup_at(&cache, &third, later(45)).await.unwrap();
+        let reply = decode(&hit);
+        assert_eq!(reply.id, 88);
+        assert_eq!(reply.queries[0].name().to_string(), "EXAMPLE.com.");
+        assert_eq!(reply.queries[0].query_type(), RecordType::A);
+        assert_eq!(reply.queries[0].query_class(), DNSClass::IN);
+        assert_eq!(reply.answers[0].ttl, 255);
+    }
+
+    fn custom_route(upstream: &str, matched: Option<&str>) -> Arc<RouteRecord> {
+        Arc::new(RouteRecord {
+            rule_index: matched.map(|_| 1),
+            matched: matched.map(str::to_string),
+            upstream: upstream.to_string(),
+            proxy: Some("proxy-a".to_string()),
+            ecs: Some("198.51.100.0/24".to_string()),
+            passed_over: None,
+            rate_limited: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_entries_with_identical_routes_share_one_route_record() {
+        let shared_cache = DnsCache::new(config());
+        let a = request(1, "a.example.", RecordType::A);
+        let b = request(2, "b.example.", RecordType::A);
+        shared_cache
+            .store(
+                &shared_cache.key(&a).unwrap(),
+                &response(&a, ResponseCode::NoError, Some(300)),
+                "".into(),
+                custom_route("alidns", Some("domain_suffix:example")),
+            )
+            .await;
+        shared_cache
+            .store(
+                &shared_cache.key(&b).unwrap(),
+                &response(&b, ResponseCode::NoError, Some(300)),
+                "".into(),
+                custom_route("alidns", Some("domain_suffix:example")),
+            )
+            .await;
+
+        let hit_a = lookup(&shared_cache, &a).await.unwrap();
+        let hit_b = lookup(&shared_cache, &b).await.unwrap();
+        assert!(Arc::ptr_eq(&hit_a.route, &hit_b.route));
+
+        // Distinct routes with identical string lengths must report more memory than shared ones
+        let distinct_cache = DnsCache::new(config());
+        distinct_cache
+            .store(
+                &distinct_cache.key(&a).unwrap(),
+                &response(&a, ResponseCode::NoError, Some(300)),
+                "".into(),
+                custom_route("alidns", Some("domain_suffix:example")),
+            )
+            .await;
+        distinct_cache
+            .store(
+                &distinct_cache.key(&b).unwrap(),
+                &response(&b, ResponseCode::NoError, Some(300)),
+                "".into(),
+                custom_route("dnspod", Some("domain_suffix:example")),
+            )
+            .await;
+
+        let (shared_count, shared_bytes) = shared_cache.memory();
+        let (distinct_count, distinct_bytes) = distinct_cache.memory();
+        assert_eq!((shared_count, distinct_count), (2, 2));
+        assert!(
+            shared_bytes < distinct_bytes,
+            "shared ({shared_bytes}) should be less than distinct ({distinct_bytes})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_route_interner_releases_dropped_routes() {
+        let cache = DnsCache::new(CacheConfig {
+            negative_ttl: 0,
+            ..config()
+        });
+        let req = request(1, "ephemeral.example.", RecordType::A);
+        let key = cache.key(&req).unwrap();
+        cache
+            .store(
+                &key,
+                &response(&req, ResponseCode::NoError, Some(300)),
+                "".into(),
+                custom_route("alidns", Some("domain:ephemeral.example")),
+            )
+            .await;
+
+        let weak = {
+            let hit = lookup(&cache, &req).await.unwrap();
+            Arc::downgrade(&hit.route)
+        };
+        assert_eq!(weak.strong_count(), 1);
+
+        // Invalidating the entry must release the route rather than leaking it in the interner
+        cache
+            .store(
+                &key,
+                &response(&req, ResponseCode::NXDomain, None),
+                "".into(),
+                custom_route("alidns", None),
+            )
+            .await;
+        cache.cache.run_pending_tasks().await;
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn test_route_interner_keeps_sweeping_when_live_routes_remain() {
+        let interner = RouteInterner::new();
+        // Hold two live routes across multiple sweep cycles (reproduces the growing-threshold bug)
+        let _live_a = interner.intern(RouteRecord {
+            rule_index: Some(1),
+            matched: Some("domain:live-a.example".to_string()),
+            upstream: "alidns".to_string(),
+            proxy: None,
+            ecs: None,
+            passed_over: None,
+            rate_limited: false,
+        });
+        let _live_b = interner.intern(RouteRecord {
+            rule_index: Some(1),
+            matched: Some("domain:live-b.example".to_string()),
+            upstream: "alidns".to_string(),
+            proxy: None,
+            ecs: None,
+            passed_over: None,
+            rate_limited: false,
+        });
+
+        for i in 0..2_000 {
+            let _ephemeral = interner.intern(RouteRecord {
+                rule_index: Some(2),
+                matched: Some(format!("domain:ephemeral-{i}.example")),
+                upstream: "cloudflare".to_string(),
+                proxy: None,
+                ecs: None,
+                passed_over: None,
+                rate_limited: false,
+            });
+        }
+
+        let bucket_count = interner.table.lock().unwrap().buckets.len();
+        assert!(
+            bucket_count <= ROUTE_SWEEP_MIN_THRESHOLD + 2,
+            "interner leaked dead buckets across sweeps: {bucket_count}"
+        );
     }
 }
